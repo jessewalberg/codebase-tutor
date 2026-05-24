@@ -1,0 +1,12 @@
+node_modules/
+dist/
+coverage/
+*.log
+.env
+.env.*
+!.env.example
+.DS_Store
+
+# Per-target generated learner state (corpus, weak-spot log, SRS schedule)
+.tutor/
+*.tutor.db
