@@ -301,10 +301,11 @@ export function makeRealExec(
 ): ScannerExec {
   return async (content: string): Promise<SecretFinding[]> => {
     if (tool === "gitleaks") {
-      // gitleaks stdin: read from STDIN, JSON report to stdout.
+      // gitleaks stdin: read from STDIN, JSON report to stdout. gitleaks treats
+      // `-` (not `/dev/stdout`, which it refuses as "not writable") as stdout.
       const { stdout } = await runner(
         "gitleaks",
-        ["stdin", "--report-format", "json", "--report-path", "/dev/stdout", "--no-banner"],
+        ["stdin", "--report-format", "json", "--report-path", "-", "--no-banner"],
         content,
       );
       return parseGitleaks(content, stdout);
