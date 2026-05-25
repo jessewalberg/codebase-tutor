@@ -18,7 +18,7 @@ review_by: 2026-09-01
 
 ## Decision
 
-The safety gate is implemented by **wrapping the `LLMProvider`** (`gateProvider(inner)` returns a new provider that closes over `inner`, which is never an enumerable property). Corpus/research modules receive only the gate-wrapped instance — there is no reference path to the raw adapter. Every egress path (`complete`/`stream`/`completeStructured`) runs ingested content through: normalize invisible chars → secret-scan + redact (gitleaks → secretlint → hard-refuse) → datamark untrusted content (strictest tier for web-research). Git history is redacted **before** assembly into any corpus chunk.
+The safety gate is implemented by **wrapping the `LLMProvider`** (`gateProvider(inner)` returns a new provider that closes over `inner`, which is never an enumerable property). Corpus/research modules receive only the gate-wrapped instance — there is no reference path to the raw adapter. Every egress path (`complete`/`stream`/`completeStructured`) runs ingested content through: normalize invisible chars → secret-scan + redact (gitleaks → secretlint → hard-refuse) → datamark **all** untrusted content (interleave a marker so a contiguous injected instruction can't read as a command); the `strictest` tier adds a web-research provenance flag and is reserved for stricter escalation. This includes the grader's learner-answer and rubric inputs (the per-element-flip vector), so ADR-0002's datamarking claim holds for the default tier too. Git history is redacted **before** assembly into any corpus chunk. (Ingested *source code* the builder must comprehend is sent as trusted content, not through these tiers, so datamarking never degrades code understanding.)
 
 ## Context
 

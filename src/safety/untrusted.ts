@@ -28,7 +28,7 @@ export interface WrappedContent {
 }
 
 /** Default datamark token — a high-entropy sentinel unlikely to occur in source. */
-const DEFAULT_MARKER = "⦗DATAMARK⦘";
+export const DEFAULT_MARKER = "⦗DATAMARK⦘";
 
 /**
  * Characters that are invisible or alter rendering/segmentation and are a known
@@ -66,19 +66,20 @@ function neutralizeEnvelope(text: string): string {
 
 /**
  * Wrap untrusted content as clearly-delimited DATA. The body is always
- * invisible-normalized first; the `strictest` tier additionally datamarks the
- * body and flags web-research provenance (the highest-risk input class).
+ * invisible-normalized and datamarked (both tiers); the `strictest` tier
+ * additionally flags web-research provenance (the highest-risk input class) and
+ * is reserved for stricter escalation.
  */
 export function wrapUntrusted(content: string, opts: WrapOptions): WrappedContent {
   const marker = opts.marker ?? DEFAULT_MARKER;
   const normalized = normalizeInvisible(content);
 
-  let body = normalized;
-  let provenance = "ingested";
-  if (opts.tier === "strictest") {
-    provenance = "web-research";
-    body = datamark(normalized, marker);
-  }
+  // Both tiers datamark the body (Microsoft Spotlighting): interleaving a marker
+  // between tokens means a contiguous injected instruction inside the payload
+  // cannot read as control text. `strictest` additionally flags web-research
+  // provenance (the highest-risk class) and is reserved for stricter escalation.
+  const provenance = opts.tier === "strictest" ? "web-research" : "ingested";
+  const body = datamark(normalized, marker);
 
   // Escape after datamarking so a marker is never injected mid-tag.
   const safeBody = neutralizeEnvelope(body);

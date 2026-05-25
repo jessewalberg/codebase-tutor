@@ -16,6 +16,7 @@ import { GitleaksScanner, type ScannerExec } from "../../src/safety/secret-scan.
 import type { LLMProvider, CompleteRequest } from "../../src/llm/provider.js";
 import type { StructuredResult } from "../../src/llm/structured.js";
 import { coerceStructured } from "../../src/llm/structured.js";
+import { DEFAULT_MARKER } from "../../src/safety/untrusted.js";
 import type { Rubric } from "../../src/rubric/types.js";
 import type { ZodType } from "zod";
 import type { ExamResult } from "../../src/exam/exam.js";
@@ -60,14 +61,17 @@ function answerDrivenGrader(
 }
 
 /**
- * The gate datamarks the answer, so the exact string is embedded but surrounded
- * by wrapper markup. Match by checking which known reference answer is contained
- * in the gated content.
+ * The gate datamarks the answer (a marker is interleaved between tokens), so the
+ * exact answer string is NOT a contiguous substring of the gated content. Strip
+ * the marker (and collapse whitespace) to reconstruct the token stream, then
+ * match which known reference answer it contains.
  */
 const KNOWN_ANSWERS = new Set<string>();
 function matchAnswer(verdictsFor: (a: string) => object, gated: string): object {
+  const norm = (s: string): string => s.split(DEFAULT_MARKER).join(" ").replace(/\s+/g, " ");
+  const haystack = norm(gated);
   for (const a of KNOWN_ANSWERS) {
-    if (gated.includes(a)) return verdictsFor(a);
+    if (haystack.includes(norm(a))) return verdictsFor(a);
   }
   throw new Error(`answerDrivenGrader: no known answer found in gated content`);
 }

@@ -39,11 +39,14 @@ describe("datamark", () => {
 });
 
 describe("wrapUntrusted", () => {
-  it("wraps content in XML tags and marks it as DATA, not instructions", () => {
-    const wrapped = wrapUntrusted("some readme text", { tier: "default" });
+  it("wraps content in XML tags and datamarks the body at the default tier", () => {
+    const wrapped = wrapUntrusted("some readme text", { tier: "default", marker: "QQ" });
     expect(wrapped.text).toMatch(/<untrusted-data[^>]*>/);
     expect(wrapped.text).toContain("</untrusted-data>");
-    expect(wrapped.text).toContain("some readme text");
+    // datamarked: words survive individually, the contiguous phrase does not
+    expect(wrapped.text).toContain("QQ");
+    expect(wrapped.text).toContain("readme");
+    expect(wrapped.text).not.toContain("some readme text");
   });
 
   it("normalizes invisible characters before wrapping", () => {
