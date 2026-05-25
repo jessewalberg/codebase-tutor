@@ -17,7 +17,9 @@ import { input } from "@inquirer/prompts";
 import { runExam, type ExamDeps, type ExamIO } from "../exam/exam.js";
 import { gateProvider, type GatedProvider } from "../safety/egress-gate.js";
 import { resolveProviders, type ProviderMode } from "../llm/config.js";
+import { formatGraderModelList, resolveGraderModel } from "../llm/grader-models.js";
 import { resolveScanner } from "../safety/secret-scan.js";
+import { resolveStorePath } from "./store-path.js";
 import type { Store } from "../store/store.js";
 import type { Rubric } from "../rubric/types.js";
 import type { ExpeditionStop } from "../ingest/expedition-order.js";
@@ -48,17 +50,22 @@ export interface ExamCorpus {
   store: Store;
   rubrics: Map<string, Rubric>;
   expedition: ExpeditionStop[];
+  domain?: string;
+  industrySummary?: string;
 }
 
 /** Assemble the gated grader + console IO and run the exam over a loaded corpus. */
 export async function examAction(
   corpus: ExamCorpus,
-  opts: { provider?: ProviderMode } = {},
+  opts: { provider?: ProviderMode; graderModel?: string } = {},
   io: ExamIO = createConsoleExamIO(),
 ): Promise<void> {
   // Grader egress is always gated (datamarking + secret-scan + redaction); the
   // exam only ever holds the wrapped provider — never the raw adapter.
-  const { grader } = resolveProviders(process.env, console.warn, opts.provider);
+  const { grader } = resolveProviders(process.env, console.warn, {
+    ...(opts.provider !== undefined ? { mode: opts.provider } : {}),
+    ...(opts.graderModel !== undefined ? { graderModel: opts.graderModel } : {}),
+  });
   const gatedGrader: GatedProvider = gateProvider(grader, {
     scannerFactory: resolveScanner,
   });
@@ -69,6 +76,16 @@ export async function examAction(
     expedition: corpus.expedition,
     rubrics: corpus.rubrics,
     io,
+    ...(corpus.domain !== undefined || corpus.industrySummary !== undefined
+      ? {
+          topicPrompt: {
+            ...(corpus.domain !== undefined ? { domain: corpus.domain } : {}),
+            ...(corpus.industrySummary !== undefined
+              ? { industrySummary: corpus.industrySummary }
+              : {}),
+          },
+        }
+      : {}),
   };
   await runExam(deps);
 }
@@ -76,30 +93,65 @@ export async function examAction(
 /** Register the `exam` command on a commander program. */
 export function registerExamCommand(
   program: Command,
-  loadCorpus: () => ExamCorpus | null,
+  loadCorpus: (storePath: string) => ExamCorpus | null,
 ): void {
   program
     .command("exam")
     .description("A full closed-book mock interview + predicted readiness verdict")
     .option(
+      "--target <path|url>",
+      "examine the codebase onboarded under this path/URL (selects its corpus); omit for the default slot",
+    )
+    .option("--db <path>", "explicit Store DB path (overrides --target)")
+    .option(
       "--provider <cli|api>",
       "LLM backing: 'cli' uses your claude+codex logins (no keys); 'api' uses ANTHROPIC_API_KEY+OPENAI_API_KEY",
       "cli",
     )
-    .action(async (opts: { provider: ProviderMode }) => {
-      // The corpus comes from an onboarded target's Store. Without one there is
-      // nothing to examine — refuse clearly instead of inventing a corpus.
-      const corpus = loadCorpus();
+    .option(
+      "--grader-model <model>",
+      "grader model id (see list below; TUTOR_GRADER_MODEL env; interactive pick when unset on a TTY)",
+    )
+    .addHelpText(
+      "after",
+      `\nGrader models (--provider cli):\n${formatGraderModelList("cli")}\n\nGrader models (--provider api):\n${formatGraderModelList("api")}`,
+    )
+    .action(
+      async (opts: {
+        provider: ProviderMode;
+        graderModel?: string;
+        target?: string;
+        db?: string;
+      }) => {
+      // The corpus comes from an onboarded target's Store, selected by
+      // --db/--target (default slot otherwise). Without one there is nothing to
+      // examine — refuse clearly instead of inventing a corpus.
+      const corpus = loadCorpus(resolveStorePath(opts));
       if (corpus === null) {
         console.error(
-          "exam: no onboarded corpus found. Run `tutor onboard <path|url>` first.",
+          "exam: no onboarded corpus found for that target. Run `tutor onboard <path|url> [--target <path|url>]` first.",
         );
         process.exitCode = 1;
         return;
       }
+      let graderModel: string;
+      try {
+        graderModel = await resolveGraderModel({
+          mode: opts.provider,
+          ...(opts.graderModel !== undefined ? { explicit: opts.graderModel } : {}),
+        });
+      } catch (e) {
+        console.error(String(e));
+        process.exitCode = 1;
+        return;
+      }
+
       // Always close the corpus Store, even if the exam throws (match onboard).
       try {
-        await examAction(corpus, { provider: opts.provider });
+        await examAction(corpus, {
+          provider: opts.provider,
+          graderModel,
+        });
       } finally {
         corpus.store.close();
       }

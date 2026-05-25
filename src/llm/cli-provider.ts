@@ -54,6 +54,14 @@ export interface CliRunOptions {
 /** Default per-invocation CLI timeout (ms). A hung `claude`/`codex` must not wedge. */
 export const DEFAULT_CLI_TIMEOUT_MS = 120_000;
 
+/** Resolve CLI timeout from `TUTOR_CLI_TIMEOUT_MS` or the default. */
+export function resolveCliTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.TUTOR_CLI_TIMEOUT_MS;
+  if (raw === undefined || raw.trim() === "") return DEFAULT_CLI_TIMEOUT_MS;
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? n : DEFAULT_CLI_TIMEOUT_MS;
+}
+
 /**
  * Injectable seam for spawning a CLI. Production uses {@link defaultCliRunner}
  * (node:child_process); tests inject a fake that records args/stdin and returns
@@ -77,7 +85,7 @@ export type CliRunner = (
  */
 export const defaultCliRunner: CliRunner = (cmd, args, opts) =>
   new Promise<CliRunResult>((resolve, reject) => {
-    const timeout = opts.timeoutMs ?? DEFAULT_CLI_TIMEOUT_MS;
+    const timeout = opts.timeoutMs ?? resolveCliTimeoutMs();
     let settled = false;
     const settle = (fn: () => void): void => {
       if (settled) return;

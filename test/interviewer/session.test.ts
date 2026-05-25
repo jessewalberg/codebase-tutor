@@ -120,7 +120,7 @@ describe("runSession — weak-spot interrupt before new material (AE3)", () => {
     expect(result.askedOrder[0]).toBe("beta");
     expect(result.askedOrder[1]).toBe("alpha");
     // And the interrupt is announced as such in the transcript.
-    expect(io.prints.join("\n").toLowerCase()).toMatch(/weak spot|revisit|interrupt/);
+    expect(io.prints.join("\n").toLowerCase()).toMatch(/weak spot|revisit/);
   });
 });
 

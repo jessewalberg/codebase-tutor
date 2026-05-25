@@ -35,7 +35,7 @@ import {
 import type { LLMProvider } from "../llm/provider.js";
 import { inferDomain, type ConfirmDomain, type DomainDescriptor } from "../corpus/domain.js";
 import { researchIndustry, type FetchFn, type IndustryContext } from "../corpus/research.js";
-import { buildGlossary, type Glossary } from "../corpus/glossary.js";
+import { buildGlossary, type Glossary, type GlossaryTerm } from "../corpus/glossary.js";
 import {
   buildExpedition,
   type ExpeditionTopic,
@@ -117,6 +117,38 @@ export interface OnboardResult {
 }
 
 const DEFAULT_TOKEN_BUDGET = 100_000;
+
+/** Cap domain-concept rubric topics seeded from the glossary (industry vocabulary). */
+const MAX_DOMAIN_CONCEPT_TOPICS = 6;
+
+/** Stable topic id for an industry/domain glossary term. */
+function conceptTopicId(term: string): string {
+  return `concept:${term}`;
+}
+
+/** Pick a code stop whose symbols or path best match a glossary term. */
+function bestCodeStopForTerm(
+  term: string,
+  codeStops: readonly ExpeditionStop[],
+): ExpeditionStop | undefined {
+  const lower = term.toLowerCase();
+  return (
+    codeStops.find((s) => s.symbols.some((sym) => sym.toLowerCase().includes(lower))) ??
+    codeStops.find((s) => s.file.toLowerCase().includes(lower)) ??
+    codeStops.find((s) => s.reason === "domain-concept")
+  );
+}
+
+/** Insert concept stops after foundational docs and before implementation code. */
+function mergeConceptStops(
+  expedition: ExpeditionStop[],
+  conceptStops: ExpeditionStop[],
+): ExpeditionStop[] {
+  if (conceptStops.length === 0) return expedition;
+  const firstCodeIdx = expedition.findIndex((s) => s.kind === "code");
+  const insertAt = firstCodeIdx === -1 ? expedition.length : firstCodeIdx;
+  return [...expedition.slice(0, insertAt), ...conceptStops, ...expedition.slice(insertAt)];
+}
 
 /**
  * When even the single highest-ranked tag overflows the token budget,
@@ -295,6 +327,43 @@ export async function onboardCodebase(
     rubrics.set(stop.file, rubric);
   }
 
+  // 10b. Industry/domain concept topics (from glossary + research) — asked in
+  // spar/exam alongside file-path topics so learners explain problem-space
+  // vocabulary AND how the codebase implements it.
+  const conceptStops: ExpeditionStop[] = [];
+  const domainTerms: GlossaryTerm[] = glossary.terms
+    .filter((t) => t.kind === "domain")
+    .slice(0, MAX_DOMAIN_CONCEPT_TOPICS);
+  for (let i = 0; i < domainTerms.length; i += 1) {
+    const term = domainTerms[i]!;
+    const anchor = bestCodeStopForTerm(term.term, codeStops);
+    if (anchor === undefined) continue;
+    const topicId = conceptTopicId(term.term);
+    conceptStops.push({
+      kind: "code",
+      file: topicId,
+      symbols: [term.term],
+      reason: "domain-concept",
+      priority: 750 + i,
+    });
+    const built = await buildRubric(
+      {
+        topic: topicId,
+        codeExcerpt: srcByPath.get(anchor.file) ?? "",
+        conceptContext: {
+          term: term.term,
+          definition: term.definition,
+          domain: domain.domain,
+          industrySummary: industry.summary,
+        },
+      },
+      { provider: deps.builder },
+    );
+    const { rubric } = validateRubric(built, codeMap, { allowUngrounded: true });
+    rubrics.set(topicId, rubric);
+  }
+  const fullExpedition = mergeConceptStops(expedition, conceptStops);
+
   // 11. PERSIST the corpus + seed the SRS deck from the glossary — ATOMICALLY.
   // A single transaction so a failure can't leave a half-written DB (a persisted
   // corpus with no SRS deck, or vice versa).
@@ -307,7 +376,7 @@ export async function onboardCodebase(
     domain,
     industry,
     glossary,
-    expedition,
+    expedition: fullExpedition,
     expeditionTopics,
     whyBank,
     rubrics,
@@ -323,7 +392,7 @@ export async function onboardCodebase(
     domain,
     industry,
     glossary,
-    expedition,
+    expedition: fullExpedition,
     expeditionTopics,
     whyBank,
     rubrics,

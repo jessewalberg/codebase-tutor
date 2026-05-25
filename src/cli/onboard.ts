@@ -19,9 +19,10 @@ import { onboardCodebase } from "../pipeline/onboard.js";
 import { resolveProviders, type ProviderMode } from "../llm/config.js";
 import { gateProvider, type GatedProvider } from "../safety/egress-gate.js";
 import { resolveScanner } from "../safety/secret-scan.js";
+import { createIndustryWebFetch, isWebResearchEnabled } from "../corpus/web-fetch.js";
 import { TreeSitterParser } from "../ingest/parser.js";
 import { openStore } from "../store/sqlite.js";
-import { defaultStorePath } from "./store-path.js";
+import { resolveStorePath } from "./store-path.js";
 
 /** Create the parent directory of a DB path if it does not yet exist. */
 function ensureDir(dbPath: string): void {
@@ -35,13 +36,38 @@ export function registerOnboardCommand(program: Command): void {
     .command("onboard")
     .argument("<pathOrUrl>", "local path or repo URL to onboard")
     .description("Analyze a codebase and build its learning corpus")
-    .option("--db <path>", "explicit Store DB path (defaults to ./.tutor/corpus.db)")
+    .option(
+      "--target <path|url>",
+      "store this codebase's corpus in its own slot (keyed by this path/URL), so several onboarded codebases coexist; omit for the single default slot",
+    )
+    .option("--db <path>", "explicit Store DB path (overrides --target; defaults to ./.tutor/corpus.db)")
     .option(
       "--provider <cli|api>",
       "LLM backing: 'cli' uses your claude+codex logins (no keys); 'api' uses ANTHROPIC_API_KEY+OPENAI_API_KEY",
       "cli",
     )
-    .action(async (pathOrUrl: string, opts: { db?: string; provider: ProviderMode }) => {
+    .option(
+      "--no-web-research",
+      "skip live web industry research (code-only domain context; or set TUTOR_WEB_RESEARCH=0)",
+    )
+    .action(
+      async (
+        pathOrUrl: string,
+        opts: {
+          db?: string;
+          target?: string;
+          provider: ProviderMode;
+          noWebResearch?: boolean;
+        },
+      ) => {
+      const webResearch =
+        opts.noWebResearch !== true && isWebResearchEnabled(process.env);
+      if (webResearch) {
+        console.log(
+          "Industry research: will query the public web (Wikipedia + search) and send excerpts to the builder LLM through the egress gate.",
+        );
+      }
+
       // Builder egress is ALWAYS gated (secret-scan + redaction + datamarking);
       // the pipeline only ever holds the wrapped provider — never the raw adapter.
       const { builder } = resolveProviders(process.env, console.warn, opts.provider);
@@ -49,7 +75,7 @@ export function registerOnboardCommand(program: Command): void {
         scannerFactory: resolveScanner,
       });
 
-      const dbPath = opts.db ?? defaultStorePath();
+      const dbPath = resolveStorePath(opts);
       ensureDir(dbPath);
       const store = openStore(dbPath);
       try {
@@ -57,6 +83,7 @@ export function registerOnboardCommand(program: Command): void {
           builder: gatedBuilder,
           store,
           parser: new TreeSitterParser(),
+          ...(webResearch ? { fetchFn: createIndustryWebFetch() } : {}),
         });
         console.log(
           `Onboarded "${pathOrUrl}": ${result.expedition.length} expedition stops, ` +

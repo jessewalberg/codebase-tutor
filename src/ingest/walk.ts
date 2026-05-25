@@ -125,8 +125,47 @@ function docLanguageFor(rel: string): string | undefined {
   return undefined;
 }
 
-/** Reject lockfiles, minified bundles, sourcemaps regardless of extension. */
+/**
+ * Test-only paths and filenames — never ingested into the learning corpus.
+ * Matches common conventions across JS/TS, Python, Go, Rust, Ruby, Java, etc.
+ */
+export function isTestPath(rel: string): boolean {
+  const segments = rel.split(sep).map((s) => s.toLowerCase());
+  const testDirs = new Set([
+    "test",
+    "tests",
+    "__tests__",
+    "testing",
+    "test-fixtures",
+    "testdata",
+    "__mocks__",
+    "snapshots",
+  ]);
+  for (const segment of segments) {
+    if (testDirs.has(segment)) return true;
+  }
+
+  const base = basename(rel).toLowerCase();
+  if (
+    /\.(test|spec)\.[^.]+$/.test(base) ||
+    base.endsWith("_test.go") ||
+    base.startsWith("test_") ||
+    base.endsWith("_test.py") ||
+    base.endsWith("_test.rb") ||
+    base.endsWith("test.java") ||
+    base.endsWith("tests.java") ||
+    base.endsWith("_test.rs") ||
+    base.endsWith("_spec.ex") ||
+    base.endsWith("_spec.exs")
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/** Reject lockfiles, minified bundles, sourcemaps, and tests regardless of extension. */
 function isExcludedFile(rel: string): boolean {
+  if (isTestPath(rel)) return true;
   const base = basename(rel).toLowerCase();
   if (base.endsWith(".map")) return true; // sourcemaps
   if (/\.min\.[^.]+$/.test(base)) return true; // *.min.js / *.min.css

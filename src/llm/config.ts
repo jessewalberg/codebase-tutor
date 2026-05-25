@@ -19,6 +19,23 @@ export interface ProviderPair {
  */
 export type ProviderMode = "api" | "cli";
 
+/** Optional overrides when resolving the builder/grader pair. */
+export interface ProviderResolveOptions {
+  mode?: ProviderMode;
+  /** Grader model id (OpenAI API model or codex `-m`). */
+  graderModel?: string;
+  /** Builder model id (Anthropic API model or claude `--model`). */
+  builderModel?: string;
+}
+
+function normalizeResolveOptions(
+  options?: ProviderMode | ProviderResolveOptions,
+): ProviderResolveOptions {
+  if (options === undefined) return {};
+  if (options === "cli" || options === "api") return { mode: options };
+  return options;
+}
+
 /**
  * Warn (do not throw) when builder and grader share a family. The split's value
  * is breaking *self-preference* circularity; same-family reduces that protection.
@@ -48,14 +65,21 @@ export function assertDistinctFamilies(
 export function resolveProviders(
   env: NodeJS.ProcessEnv = process.env,
   warn: (msg: string) => void = console.warn,
-  mode?: ProviderMode,
+  options?: ProviderMode | ProviderResolveOptions,
 ): ProviderPair {
+  const opts = normalizeResolveOptions(options);
   const resolvedMode: ProviderMode =
-    mode ?? (env.TUTOR_PROVIDER === "api" ? "api" : "cli");
+    opts.mode ?? (env.TUTOR_PROVIDER === "api" ? "api" : "cli");
+  const builderModel = opts.builderModel ?? env.TUTOR_BUILDER_MODEL;
+  const graderModel = opts.graderModel ?? env.TUTOR_GRADER_MODEL;
 
   if (resolvedMode === "cli") {
-    const builder = new ClaudeCliProvider();
-    const grader = new CodexCliProvider();
+    const builder = new ClaudeCliProvider(
+      builderModel !== undefined && builderModel.length > 0 ? { model: builderModel } : {},
+    );
+    const grader = new CodexCliProvider(
+      graderModel !== undefined && graderModel.length > 0 ? { model: graderModel } : {},
+    );
     assertDistinctFamilies(builder, grader, warn);
     return { builder, grader };
   }
@@ -65,8 +89,14 @@ export function resolveProviders(
   if (!anthropicKey) throw new Error("ANTHROPIC_API_KEY is required (builder provider).");
   if (!openaiKey) throw new Error("OPENAI_API_KEY is required (grader provider).");
 
-  const builder = new AnthropicProvider({ apiKey: anthropicKey });
-  const grader = new OpenAIProvider({ apiKey: openaiKey });
+  const builder = new AnthropicProvider({
+    apiKey: anthropicKey,
+    ...(builderModel !== undefined && builderModel.length > 0 ? { model: builderModel } : {}),
+  });
+  const grader = new OpenAIProvider({
+    apiKey: openaiKey,
+    ...(graderModel !== undefined && graderModel.length > 0 ? { model: graderModel } : {}),
+  });
   assertDistinctFamilies(builder, grader, warn);
   return { builder, grader };
 }

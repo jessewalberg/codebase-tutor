@@ -23,6 +23,14 @@ import type { LLMProvider } from "../llm/provider.js";
 import type { GatedMessage } from "../safety/egress-gate.js";
 import type { Citation, CitationSpan, Rubric, RubricElement } from "./types.js";
 
+/** Industry/domain concept framing for concept-keyed rubrics (`concept:…` topics). */
+export interface ConceptContext {
+  term: string;
+  definition: string;
+  domain: string;
+  industrySummary?: string;
+}
+
 export interface BuildRubricInput {
   /** The topic to derive a rubric for (typically an expedition stop). */
   topic: string;
@@ -30,6 +38,8 @@ export interface BuildRubricInput {
   codeExcerpt: string;
   /** Optional related test excerpt — tests are first-class citation targets. */
   testExcerpt?: string;
+  /** When set, the rubric is anchored on a domain/industry concept, not just a file. */
+  conceptContext?: ConceptContext;
 }
 
 export interface BuildRubricDeps {
@@ -79,12 +89,20 @@ const SYSTEM_PROMPT = [
 ].join("\n");
 
 function buildMessages(input: BuildRubricInput): GatedMessage[] {
-  const parts = [
-    `Topic: ${input.topic}`,
-    "",
-    "Code excerpt (citation target):",
-    input.codeExcerpt,
-  ];
+  const parts = [`Topic: ${input.topic}`];
+  if (input.conceptContext !== undefined) {
+    const c = input.conceptContext;
+    parts.push(
+      "",
+      "Domain concept (what the learner must explain):",
+      `${c.term}: ${c.definition}`,
+      `Domain: ${c.domain}`,
+    );
+    if (c.industrySummary !== undefined && c.industrySummary.length > 0) {
+      parts.push("", "Industry context:", c.industrySummary);
+    }
+  }
+  parts.push("", "Code excerpt (citation target):", input.codeExcerpt);
   if (input.testExcerpt !== undefined) {
     parts.push("", "Test excerpt (citation target):", input.testExcerpt);
   }

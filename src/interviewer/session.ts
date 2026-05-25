@@ -39,6 +39,10 @@ import { DEFAULT_FOLLOWUP_BUDGET, nextFollowup, type GapStatus } from "./followu
 import { nextProbe } from "../grader/probes.js";
 import { reveal } from "./reveal.js";
 import { scoreTopic, type GroundedCounts, type TopicSignals } from "../readiness/score.js";
+import {
+  formatClosedBookQuestion,
+  type TopicPromptContext,
+} from "./topic-prompt.js";
 
 /**
  * The injectable interactive boundary. `ask` returns the learner's typed answer;
@@ -76,6 +80,8 @@ export interface SessionDeps {
   followupBudget?: number;
   /** Cap on topics covered this session (the bounded queue). */
   maxTopics?: number;
+  /** Domain + industry framing for concept-first closed-book questions. */
+  topicPrompt?: TopicPromptContext;
   /** Resume from a previously preserved {@link SessionState}. */
   resumeFrom?: SessionState;
 }
@@ -121,6 +127,14 @@ function buildQueue(deps: SessionDeps): string[] {
 
   const cap = deps.maxTopics ?? queue.length;
   return queue.slice(0, cap);
+}
+
+/** Lookup an expedition stop by topic id (file path or `concept:…` key). */
+function stopForTopic(
+  expedition: readonly ExpeditionStop[],
+  topicId: string,
+): ExpeditionStop | undefined {
+  return expedition.find((s) => s.file === topicId);
 }
 
 /** Detect a clean "I don't know" concession (case/spacing tolerant). */
@@ -232,11 +246,12 @@ export async function runSession(deps: SessionDeps): Promise<SessionResult> {
     const isInterrupt = (openWeakByTopic.get(topicId)?.length ?? 0) > 0;
 
     if (isInterrupt) {
-      io.print(`Revisiting a weak spot before new material: ${topicId}.`);
+      io.print(`Revisiting a weak spot before new material.`);
     }
 
-    // Initial question — one terse sentence, no affirmation, no answer echo.
-    const answer = await io.ask(`Explain ${topicId} cold — what does it do and why?`);
+    const stop = stopForTopic(deps.expedition, topicId);
+    const question = formatClosedBookQuestion(topicId, stop, deps.topicPrompt);
+    const answer = await io.ask(question);
     if (answer === PAUSE_TOKEN) {
       paused = true;
       break;

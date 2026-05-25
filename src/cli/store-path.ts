@@ -2,12 +2,12 @@
  * Where the per-target Store DB lives. Shared by every command so `onboard`
  * writes the corpus to the same file `spar`/`exam`/`progress` read it from.
  *
- * v1 proves on ONE active target at a time (the plan's Phase B/C/D run against
- * Meridian). So the default is a single DB file under a `.tutor/` dir in the
- * current working directory; `--db <path>` overrides it for a specific target.
- * A per-target derivation ({@link storePathFor}) is provided for when multiple
- * targets are onboarded side by side — it keys the filename off a stable hash of
- * the target input so re-onboarding the same target reuses its DB.
+ * Several codebases can be onboarded side by side (ADR-0005). Every command
+ * picks its DB through {@link resolveStorePath}: an explicit `--db <path>` wins,
+ * else `--target <path|url>` selects a stable per-codebase DB ({@link storePathFor},
+ * keyed off a hash of the target so re-onboarding the same target reuses its DB),
+ * else the single default DB ({@link defaultStorePath}) — preserving the original
+ * one-active-target workflow when no selector is passed.
  */
 
 import { createHash } from "node:crypto";
@@ -29,4 +29,29 @@ export function defaultStorePath(): string {
 export function storePathFor(target: string): string {
   const hash = createHash("sha256").update(target).digest("hex").slice(0, 12);
   return join(TUTOR_DIR, `corpus-${hash}.db`);
+}
+
+/** Store-selection options shared by every command (onboard/spar/exam/progress). */
+export interface StorePathOptions {
+  /** Explicit DB path; wins over everything when set. */
+  db?: string;
+  /** A codebase identifier (path/URL) selecting its per-target DB via {@link storePathFor}. */
+  target?: string;
+}
+
+/**
+ * Resolve which Store DB a command should use, identically across commands so
+ * `onboard --target X` and `spar --target X` agree on a file. Precedence
+ * (most specific first):
+ *
+ *   1. `--db <path>` — an explicit path the caller fully controls.
+ *   2. `--target <path|url>` — a stable per-codebase DB ({@link storePathFor}),
+ *      enabling several onboarded codebases side by side.
+ *   3. neither — the single default DB ({@link defaultStorePath}), preserving the
+ *      original one-active-target workflow.
+ */
+export function resolveStorePath(opts: StorePathOptions): string {
+  if (opts.db !== undefined) return opts.db;
+  if (opts.target !== undefined) return storePathFor(opts.target);
+  return defaultStorePath();
 }

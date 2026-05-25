@@ -13,6 +13,7 @@
 
 import { Command } from "commander";
 import { buildProgressView, type ProgressView } from "../readiness/progress.js";
+import { resolveStorePath } from "./store-path.js";
 import type { Store } from "../store/store.js";
 
 /** A one-character status glyph for the dense terminal aesthetic. */
@@ -61,16 +62,21 @@ export function progressAction(store: Store, print: (line: string) => void = con
 /** Register the `progress` command on a commander program. */
 export function registerProgressCommand(
   program: Command,
-  loadStore: () => Store | null,
+  loadStore: (storePath: string) => Store | null,
 ): void {
   program
     .command("progress")
     .description("Your per-topic readiness, aggregate signal, and weak spots")
-    .action(() => {
-      const store = loadStore();
+    .option(
+      "--target <path|url>",
+      "show progress for the codebase onboarded under this path/URL; omit for the default slot",
+    )
+    .option("--db <path>", "explicit Store DB path (overrides --target)")
+    .action((opts: { target?: string; db?: string }) => {
+      const store = loadStore(resolveStorePath(opts));
       if (store === null) {
         console.error(
-          "progress: no onboarded corpus found. Run `tutor onboard <path|url>` first.",
+          "progress: no onboarded corpus found for that target. Run `tutor onboard <path|url> [--target <path|url>]` first.",
         );
         process.exitCode = 1;
         return;

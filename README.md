@@ -26,6 +26,20 @@ code.
 - `tutor exam` — a full closed-book mock interview + readiness verdict
 - `tutor progress` — your per-topic readiness and weak spots
 
+### Working on multiple codebases
+
+Each command picks its corpus DB the same way (ADR-0005): pass `--target <path|url>`
+to keep several onboarded codebases side by side, or omit it for the single
+default slot. `--db <path>` is an explicit override.
+
+```bash
+pnpm dev onboard /path/to/repo-a --target /path/to/repo-a
+pnpm dev onboard /path/to/repo-b --target /path/to/repo-b
+pnpm dev spar --target /path/to/repo-a      # spar repo-a
+pnpm dev progress --target /path/to/repo-b  # repo-b's progress
+pnpm dev spar                               # the default slot (no --target)
+```
+
 ## Requirements
 
 - Node ≥ 22.13 (stable `node:sqlite`; developed on 24)

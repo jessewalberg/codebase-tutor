@@ -42,6 +42,10 @@ import type { TopicOutcome } from "../grader/compose.js";
 import { gradeAnswer } from "../grader/grade.js";
 import { isExamUnlocked } from "../readiness/score.js";
 import { readOpaqueDoc, storeOpaqueDoc, type OpaqueDocSpec } from "../store/opaque-doc.js";
+import {
+  formatClosedBookQuestion,
+  type TopicPromptContext,
+} from "../interviewer/topic-prompt.js";
 
 /**
  * The injectable interactive boundary for the exam. Mirrors the U9 session IO
@@ -96,6 +100,8 @@ export interface ExamDeps {
   rubrics: Map<string, Rubric>;
   /** The interactive boundary (scripted in tests). */
   io: ExamIO;
+  /** Domain + industry framing for concept-first closed-book questions. */
+  topicPrompt?: TopicPromptContext;
   /** Clock; defaults to `Date.now`. */
   now?: () => number;
 }
@@ -195,8 +201,9 @@ export async function runExam(deps: ExamDeps): Promise<ExamResult> {
 
   for (const topicId of queue) {
     const rubric = deps.rubrics.get(topicId)!;
+    const stop = deps.expedition.find((s) => s.file === topicId);
     const answer = await io.ask(
-      `Explain ${topicId} cold — what does it do and why?`,
+      formatClosedBookQuestion(topicId, stop, deps.topicPrompt),
       topicId,
     );
 

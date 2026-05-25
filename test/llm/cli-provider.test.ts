@@ -348,4 +348,17 @@ describe("resolveProviders provider mode", () => {
     expect(pair.builder).not.toBeInstanceOf(ClaudeCliProvider);
     expect(pair.grader).not.toBeInstanceOf(CodexCliProvider);
   });
+
+  it("accepts graderModel in options for cli mode", () => {
+    const pair = resolveProviders({}, vi.fn(), {
+      mode: "cli",
+      graderModel: "gpt-5.3-codex",
+    });
+    expect(pair.grader).toBeInstanceOf(CodexCliProvider);
+  });
+
+  it("honors TUTOR_GRADER_MODEL from env", () => {
+    const pair = resolveProviders({ TUTOR_GRADER_MODEL: "o3" }, vi.fn(), "cli");
+    expect(pair.grader).toBeInstanceOf(CodexCliProvider);
+  });
 });

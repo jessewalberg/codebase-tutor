@@ -5,6 +5,7 @@ import { join } from "node:path";
 import {
   enumerateSourceFiles,
   DEFAULT_IGNORE_DIRS,
+  isTestPath,
   type GitLsFilesFn,
 } from "../../src/ingest/walk.js";
 
@@ -38,6 +39,10 @@ describe("enumerateSourceFiles — recursive walk (non-git dir)", () => {
     await writeFile(join(dir, "pnpm-lock.yaml"), "lockfileVersion: 9\n");
     await writeFile(join(dir, "vendor.min.js"), "a=1\n");
     await writeFile(join(dir, "bundle.js.map"), "{}\n");
+    // Test tree — must never enter the corpus.
+    await mkdir(join(dir, "test"), { recursive: true });
+    await writeFile(join(dir, "test", "app.test.ts"), "it('x', () => {});\n");
+    await writeFile(join(dir, "widget.spec.js"), "describe('x', () => {});\n");
   });
 
   afterEach(async () => {
@@ -64,6 +69,9 @@ describe("enumerateSourceFiles — recursive walk (non-git dir)", () => {
     expect(rels).not.toContain("pnpm-lock.yaml");
     expect(rels).not.toContain("vendor.min.js");
     expect(rels).not.toContain("bundle.js.map");
+    // Excluded: tests and spec files.
+    expect(rels.some((p) => p.startsWith("test"))).toBe(false);
+    expect(rels).not.toContain("widget.spec.js");
   });
 
   it("tags each source file with the grammar language id and docs as a doc language", async () => {
