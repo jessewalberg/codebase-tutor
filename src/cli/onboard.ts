@@ -1,0 +1,66 @@
+/**
+ * `tutor onboard <pathOrUrl>` — thin commander wiring for the onboarding
+ * pipeline (F1). WIRE-UP ONLY: all behavior lives in
+ * {@link ../pipeline/onboard.ts}. Here we resolve the builder/grader providers,
+ * WRAP the builder with the U4 egress gate (so every corpus module receives only
+ * the gated instance — no un-gated path exists), open the Store, run the
+ * pipeline, and print a short summary.
+ *
+ * v1 proves on ONE active target at a time, so the corpus, learner profile, weak
+ * spots, readiness, and SRS schedule live in a single default DB
+ * ({@link defaultStorePath}); `--db <path>` overrides it. `spar`/`exam`/
+ * `progress` reopen the same path and `loadCorpus` from it.
+ */
+
+import { Command } from "commander";
+import { mkdirSync } from "node:fs";
+import { dirname } from "node:path";
+import { onboardCodebase } from "../pipeline/onboard.js";
+import { resolveProviders } from "../llm/config.js";
+import { gateProvider, type GatedProvider } from "../safety/egress-gate.js";
+import { resolveScanner } from "../safety/secret-scan.js";
+import { TreeSitterParser } from "../ingest/parser.js";
+import { openStore } from "../store/sqlite.js";
+import { defaultStorePath } from "./store-path.js";
+
+/** Create the parent directory of a DB path if it does not yet exist. */
+function ensureDir(dbPath: string): void {
+  if (dbPath === ":memory:") return;
+  mkdirSync(dirname(dbPath), { recursive: true });
+}
+
+/** Register the `onboard` command on a commander program. */
+export function registerOnboardCommand(program: Command): void {
+  program
+    .command("onboard")
+    .argument("<pathOrUrl>", "local path or repo URL to onboard")
+    .description("Analyze a codebase and build its learning corpus")
+    .option("--db <path>", "explicit Store DB path (defaults to ./.tutor/corpus.db)")
+    .action(async (pathOrUrl: string, opts: { db?: string }) => {
+      // Builder egress is ALWAYS gated (secret-scan + redaction + datamarking);
+      // the pipeline only ever holds the wrapped provider — never the raw adapter.
+      const { builder } = resolveProviders();
+      const gatedBuilder: GatedProvider = gateProvider(builder, {
+        scannerFactory: resolveScanner,
+      });
+
+      const dbPath = opts.db ?? defaultStorePath();
+      ensureDir(dbPath);
+      const store = openStore(dbPath);
+      try {
+        const result = await onboardCodebase(pathOrUrl, {
+          builder: gatedBuilder,
+          store,
+          parser: new TreeSitterParser(),
+        });
+        console.log(
+          `Onboarded "${pathOrUrl}": ${result.expedition.length} expedition stops, ` +
+            `${result.rubrics.size} rubrics, ${result.glossary.terms.length} glossary terms, ` +
+            `${result.cardsSeeded} SRS cards seeded.`,
+        );
+        console.log(`Corpus stored at ${dbPath}. Run \`tutor spar\` to start.`);
+      } finally {
+        store.close();
+      }
+    });
+}

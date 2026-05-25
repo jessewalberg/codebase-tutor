@@ -1,0 +1,310 @@
+/**
+ * The onboarding pipeline (F1) — composes the build-time units into one flow.
+ *
+ *   resolveSource → read + parse files → repo-map (PageRank) + token budget
+ *   → infer domain → research industry → derive expedition order
+ *   → glossary + expedition narrative + why-bank
+ *   → per-topic rubric + structural citation validation
+ *   → PERSIST the corpus to the Store + seed the SRS deck.
+ *
+ * TRUST BOUNDARY (load-bearing): the LLM is reached ONLY through a gate-wrapped
+ * builder ({@link OnboardDeps.builder}). This module never imports a vendor SDK
+ * and never constructs a raw adapter — every corpus module is handed the same
+ * gated provider, so no path reaches an un-gated LLM call (plan U4). All seams
+ * (provider, store, parser, file reader, web fetch, scanner, confirm prompt) are
+ * injectable so the whole pipeline runs offline under test.
+ */
+
+import { resolveSource, type CloneFn, type ResolvedSource } from "../ingest/source.js";
+import {
+  EXTENSION_TO_LANGUAGE,
+  type Parser,
+  type ParsedFile,
+} from "../ingest/parser.js";
+import {
+  buildSymbolGraph,
+  rankTags,
+  selectWithinTokenBudget,
+  type RankedTag,
+} from "../ingest/repomap.js";
+import {
+  deriveExpeditionOrder,
+  type DocSignal,
+  type ExpeditionStop,
+} from "../ingest/expedition-order.js";
+import type { LLMProvider } from "../llm/provider.js";
+import { inferDomain, type ConfirmDomain, type DomainDescriptor } from "../corpus/domain.js";
+import { researchIndustry, type FetchFn, type IndustryContext } from "../corpus/research.js";
+import { buildGlossary, type Glossary } from "../corpus/glossary.js";
+import {
+  buildExpedition,
+  type ExpeditionTopic,
+  type ExpeditionTopicInput,
+} from "../corpus/expedition.js";
+import {
+  buildWhyBank,
+  type DecisionRecord,
+  type WhyBank,
+} from "../corpus/why-bank.js";
+import type { SecretScanner } from "../safety/secret-scan.js";
+import { buildRubric } from "../rubric/build.js";
+import { validateRubric, codeMapFromParsedFiles } from "../rubric/validate.js";
+import type { Rubric } from "../rubric/types.js";
+import { seedDeck } from "../retention/deck.js";
+import type { Store } from "../store/store.js";
+import { persistCorpus, type CorpusBundle } from "../corpus/persist.js";
+
+/** One source file read from the resolved target root. */
+export interface SourceFile {
+  /** Repo-relative path (the stable topic/citation key). */
+  path: string;
+  /** Language id (see {@link EXTENSION_TO_LANGUAGE}); "unknown" when unmapped. */
+  language: string;
+  source: string;
+}
+
+/** Reads the ingestable source files under a resolved root. Injectable seam. */
+export type ReadFilesFn = (root: string) => Promise<SourceFile[]>;
+
+/** Resolves a path/URL into a working tree. Injectable so tests stay offline. */
+export type ResolveSourceFn = (
+  input: string,
+  options: { clone?: CloneFn },
+) => Promise<ResolvedSource>;
+
+export interface OnboardDeps {
+  /**
+   * The GATE-WRAPPED builder provider. The caller wraps the raw adapter with the
+   * U4 egress gate before passing it here; every corpus module receives only
+   * this instance (no un-gated path exists).
+   */
+  builder: LLMProvider;
+  /** The per-target Store the corpus is persisted into. */
+  store: Store;
+  /** The AST parser (synthetic in tests; tree-sitter at runtime). */
+  parser: Parser;
+  /** Reads source files under the resolved root. Defaults to a filesystem walk. */
+  readFiles?: ReadFilesFn;
+  /** Resolves the path/URL into a working tree. Defaults to {@link resolveSource}. */
+  resolveSourceFn?: ResolveSourceFn;
+  /** Clone seam for URL sources (kept offline in tests). */
+  clone?: CloneFn;
+  /** Web-fetch seam for industry research; omitted ⇒ code-only research. */
+  fetchFn?: FetchFn;
+  /** Learner domain-confirmation seam (weak-signal path). */
+  confirmDomain?: ConfirmDomain;
+  /** Foundational docs detected in the target (bias the expedition order). */
+  docs?: DocSignal[];
+  /** Explicit decision records for the why-bank, if any. */
+  decisionRecords?: DecisionRecord[];
+  /** Redacted-history scanner for the why-bank's commit/PR rationale. */
+  historyScanner?: SecretScanner;
+  /** Raw (un-redacted) git history; redacted by `historyScanner` before assembly. */
+  rawHistory?: string;
+  /** Token budget for context inclusion in the repo-map. Default 100_000. */
+  tokenBudget?: number;
+  /** Clock; defaults to `Date.now`. */
+  now?: () => number;
+}
+
+/** The result of onboarding — the in-memory bundle (also persisted to the Store). */
+export interface OnboardResult {
+  domain: DomainDescriptor;
+  industry: IndustryContext;
+  glossary: Glossary;
+  expedition: ExpeditionStop[];
+  expeditionTopics: ExpeditionTopic[];
+  whyBank: WhyBank;
+  rubrics: Map<string, Rubric>;
+  /** SRS cards newly seeded from the glossary. */
+  cardsSeeded: number;
+}
+
+const DEFAULT_TOKEN_BUDGET = 100_000;
+
+/**
+ * Default filesystem file reader: walk `root`, read text files whose extension
+ * maps to a known grammar, and tag each with its language id. Lazily imports
+ * `node:fs` so tests that inject a synthetic reader never touch the disk.
+ */
+const defaultReadFiles: ReadFilesFn = async (root) => {
+  const { readdir, readFile } = await import("node:fs/promises");
+  const { join, relative, extname } = await import("node:path");
+
+  const out: SourceFile[] = [];
+  async function walk(dir: string): Promise<void> {
+    const entries = await readdir(dir, { withFileTypes: true });
+    for (const entry of entries) {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (entry.name === "node_modules" || entry.name === ".git") continue;
+        await walk(full);
+        continue;
+      }
+      const language = EXTENSION_TO_LANGUAGE[extname(entry.name)];
+      if (language === undefined) continue;
+      out.push({
+        path: relative(root, full),
+        language,
+        source: await readFile(full, "utf8"),
+      });
+    }
+  }
+  await walk(root);
+  return out;
+};
+
+/** Parse every source file through the injected parser. */
+function parseAll(parser: Parser, files: SourceFile[]): ParsedFile[] {
+  return files.map((f) => parser.parse(f));
+}
+
+/** Salient project-coined symbol names from the budget-selected ranked tags. */
+function projectSymbolsOf(selected: RankedTag[]): string[] {
+  const out: string[] = [];
+  for (const tag of selected) {
+    for (const s of tag.symbols) if (!out.includes(s)) out.push(s);
+  }
+  return out;
+}
+
+/** A path → source map for pulling each stop's code excerpt. */
+function sourceByPath(files: SourceFile[]): Map<string, string> {
+  const m = new Map<string, string>();
+  for (const f of files) m.set(f.path, f.source);
+  return m;
+}
+
+/**
+ * Onboard a codebase end-to-end. Resolves the source, builds the repo-map and
+ * expedition order, generates the gated corpus + validated rubrics, then
+ * persists the corpus and seeds the SRS deck. Returns the in-memory bundle.
+ */
+export async function onboardCodebase(
+  pathOrUrl: string,
+  deps: OnboardDeps,
+): Promise<OnboardResult> {
+  const now = deps.now ?? Date.now;
+  const readFiles = deps.readFiles ?? defaultReadFiles;
+  const tokenBudget = deps.tokenBudget ?? DEFAULT_TOKEN_BUDGET;
+
+  // 1. Resolve the source (clone a URL into a temp dir, or use a local path).
+  const resolve = deps.resolveSourceFn ?? resolveSource;
+  const resolved = await resolve(
+    pathOrUrl,
+    deps.clone !== undefined ? { clone: deps.clone } : {},
+  );
+
+  // 2. Read + parse the source files.
+  const files = await readFiles(resolved.root);
+  const parsed = parseAll(deps.parser, files);
+  const codeMap = codeMapFromParsedFiles(parsed);
+  const srcByPath = sourceByPath(files);
+
+  // 3. Repo-map: rank context inclusion by PageRank, trim to the token budget.
+  const graph = buildSymbolGraph(parsed);
+  const ranked = rankTags(graph);
+  const selected = selectWithinTokenBudget(ranked, tokenBudget);
+  const inBudget = selected.length > 0 ? selected : ranked;
+  const projectSymbols = projectSymbolsOf(inBudget);
+
+  // 4. Infer the domain (gated builder; learner confirms a weak signal).
+  const domain = await inferDomain(
+    {
+      readme: "",
+      dependencies: [],
+      codeSignals: projectSymbols,
+    },
+    {
+      provider: deps.builder,
+      ...(deps.confirmDomain !== undefined ? { confirm: deps.confirmDomain } : {}),
+    },
+  );
+
+  // 5. Research the industry (web pages, if any, go through the gate's strictest tier).
+  const industry = await researchIndustry(domain, {
+    provider: deps.builder,
+    ...(deps.fetchFn !== undefined ? { fetchFn: deps.fetchFn } : {}),
+  });
+
+  // 6. Derive the PEDAGOGICAL expedition order (distinct from PageRank centrality).
+  const domainConcepts = Array.from(
+    new Set([...domain.signals, ...industry.keyConcepts, ...projectSymbols]),
+  );
+  const expedition = deriveExpeditionOrder(inBudget, {
+    docs: deps.docs ?? [],
+    domainConcepts,
+  });
+
+  // 7. Glossary (seeds the SRS deck).
+  const glossary = await buildGlossary(
+    {
+      domain: domain.domain,
+      domainConcepts: industry.keyConcepts,
+      projectSymbols,
+    },
+    { provider: deps.builder },
+  );
+
+  // 8. Expedition narrative — one per CODE stop (doc stops have no code excerpt).
+  const codeStops = expedition.filter((s) => s.kind === "code");
+  const narrativeInputs: ExpeditionTopicInput[] = codeStops.map((stop) => ({
+    stop,
+    codeExcerpt: srcByPath.get(stop.file) ?? "",
+  }));
+  const expeditionTopics = await buildExpedition(narrativeInputs, { provider: deps.builder });
+
+  // 9. Why-bank — design rationale; history redacted before assembly.
+  const whyBank = await buildWhyBank(
+    {
+      domain: domain.domain,
+      topics: codeStops.map((s) => s.file),
+      decisionRecords: deps.decisionRecords ?? [],
+      ...(deps.rawHistory !== undefined ? { rawHistory: deps.rawHistory } : {}),
+    },
+    {
+      provider: deps.builder,
+      ...(deps.historyScanner !== undefined ? { historyScanner: deps.historyScanner } : {}),
+    },
+  );
+
+  // 10. Per-topic rubric + structural citation validation. The rubric's `topic`
+  // is the stop `file` so spar/exam look it up by the same id the queue iterates.
+  const rubrics = new Map<string, Rubric>();
+  for (const stop of codeStops) {
+    const built = await buildRubric(
+      { topic: stop.file, codeExcerpt: srcByPath.get(stop.file) ?? "" },
+      { provider: deps.builder },
+    );
+    // Validate citations against the ingested code map. `allowUngrounded` keeps
+    // a fully-inferred topic (its elements demoted to `inferred`) instead of
+    // aborting the whole onboarding — an inferred element can never alone fail a
+    // learner, so it is safe to persist.
+    const { rubric } = validateRubric(built, codeMap, { allowUngrounded: true });
+    rubrics.set(stop.file, rubric);
+  }
+
+  // 11. PERSIST the corpus + seed the SRS deck from the glossary.
+  const bundle: Omit<CorpusBundle, "store"> = {
+    domain,
+    industry,
+    glossary,
+    expedition,
+    expeditionTopics,
+    whyBank,
+    rubrics,
+  };
+  persistCorpus(deps.store, bundle);
+  const cardsSeeded = seedDeck(glossary.terms, deps.store, now());
+
+  return {
+    domain,
+    industry,
+    glossary,
+    expedition,
+    expeditionTopics,
+    whyBank,
+    rubrics,
+    cardsSeeded,
+  };
+}
