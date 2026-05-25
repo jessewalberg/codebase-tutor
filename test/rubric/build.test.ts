@@ -101,4 +101,58 @@ describe("buildRubric — gated structured candidate elements (R5)", () => {
     const allText = seen.flatMap((r) => r.messages.map((m) => m.content)).join("\n");
     expect(allText).toContain("settlement boundary");
   });
+
+  // Regression: a real onboard run died at the rubric stage because the builder
+  // model returns `span` as the code-excerpt STRING it is quoting (it cannot
+  // compute byte offsets), but the citation schema required a {startByte,endByte}
+  // object. One string span failed the whole array, aborting onboarding before
+  // any corpus persisted. The span only NARROWS a citation and is optional, so a
+  // non-object span must be dropped (keeping file+symbol grounding), not fatal —
+  // matching the `.catch` tolerance already applied to `kind`.
+  it("tolerates a non-object span: drops it, keeps file+symbol citation", async () => {
+    const raw = JSON.stringify({
+      elements: [
+        {
+          claim: "The dispatcher signs only via asWeb3Keypair().",
+          kind: "rationale",
+          citation: {
+            file: "services/packages/mm-bot/src/dispatcher.ts",
+            symbol: "execute",
+            // The model emits the code text it is citing, not byte offsets.
+            span: ".signers([deps.operator.asWeb3Keypair()])",
+          },
+        },
+      ],
+    });
+
+    const rubric = await buildRubric(
+      { topic: "operator key safety", codeExcerpt: "function execute() {}" },
+      { provider: scriptedProvider(raw) },
+    );
+
+    expect(rubric.elements).toHaveLength(1);
+    const citation = rubric.elements[0]?.citation;
+    expect(citation?.file).toBe("services/packages/mm-bot/src/dispatcher.ts");
+    expect(citation?.symbol).toBe("execute");
+    expect(citation?.span).toBeUndefined();
+  });
+
+  it("preserves a well-formed object span", async () => {
+    const raw = JSON.stringify({
+      elements: [
+        {
+          claim: "c",
+          kind: "behavior",
+          citation: { file: "f.ts", symbol: "g", span: { startByte: 10, endByte: 42 } },
+        },
+      ],
+    });
+
+    const rubric = await buildRubric(
+      { topic: "t", codeExcerpt: "x" },
+      { provider: scriptedProvider(raw) },
+    );
+
+    expect(rubric.elements[0]?.citation.span).toEqual({ startByte: 10, endByte: 42 });
+  });
 });

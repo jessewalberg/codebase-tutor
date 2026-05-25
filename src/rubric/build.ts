@@ -21,7 +21,7 @@
 import { z } from "zod";
 import type { LLMProvider } from "../llm/provider.js";
 import type { GatedMessage } from "../safety/egress-gate.js";
-import type { Citation, Rubric, RubricElement } from "./types.js";
+import type { Citation, CitationSpan, Rubric, RubricElement } from "./types.js";
 
 export interface BuildRubricInput {
   /** The topic to derive a rubric for (typically an expedition stop). */
@@ -40,12 +40,13 @@ export interface BuildRubricDeps {
 const citationSchema = z.object({
   file: z.string().min(1),
   symbol: z.string().min(1).optional(),
-  span: z
-    .object({
-      startByte: z.number().int().nonnegative(),
-      endByte: z.number().int().nonnegative(),
-    })
-    .optional(),
+  // The builder model cannot compute byte offsets, so it often returns `span` as
+  // the code-excerpt STRING it is quoting. Accept any shape here so a string never
+  // fails the whole rubric; `toCitation` keeps span only when it is a real
+  // {startByte,endByte} object. `span` merely NARROWS an already file+symbol-
+  // grounded citation, so dropping a non-object span is safe (same tolerance
+  // spirit as `kind`'s `.catch`).
+  span: z.unknown().optional(),
 });
 
 const elementSchema = z.object({
@@ -93,10 +94,20 @@ function buildMessages(input: BuildRubricInput): GatedMessage[] {
   ];
 }
 
+/** Keep a span only if it is a real {startByte,endByte} number pair; else drop it. */
+function asCitationSpan(v: unknown): CitationSpan | undefined {
+  if (typeof v !== "object" || v === null) return undefined;
+  const { startByte, endByte } = v as Record<string, unknown>;
+  return typeof startByte === "number" && typeof endByte === "number"
+    ? { startByte, endByte }
+    : undefined;
+}
+
 function toCitation(c: z.infer<typeof citationSchema>): Citation {
   const citation: Citation = { file: c.file };
   if (c.symbol !== undefined) citation.symbol = c.symbol;
-  if (c.span !== undefined) citation.span = { startByte: c.span.startByte, endByte: c.span.endByte };
+  const span = asCitationSpan(c.span);
+  if (span !== undefined) citation.span = span;
   return citation;
 }
 
