@@ -44,7 +44,7 @@ Every command takes `--provider <cli|api>` (default `cli`):
   ```bash
   claude   # ensure you're signed in
   codex    # ensure you're signed in
-  pnpm dev -- onboard <path>          # --provider cli is the default
+  pnpm dev onboard <path>             # --provider cli is the default
   ```
 
 - `--provider api` uses the vendor SDKs and requires two keys via environment:
@@ -53,7 +53,7 @@ Every command takes `--provider <cli|api>` (default `cli`):
   inject with Doppler:
 
   ```bash
-  doppler run -- pnpm dev -- onboard <path> --provider api
+  doppler run -- pnpm dev onboard <path> --provider api
   ```
 
 ## Development
@@ -61,5 +61,5 @@ Every command takes `--provider <cli|api>` (default `cli`):
 ```bash
 pnpm install
 pnpm test
-pnpm dev -- --help
+pnpm dev --help
 ```
