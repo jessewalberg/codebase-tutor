@@ -1,7 +1,7 @@
 ---
 title: "feat: Codebase Tutor — interview-grade fluency CLI"
 type: feat
-status: active
+status: completed
 date: 2026-05-24
 origin: docs/brainstorms/2026-05-24-codebase-tutor-requirements.md
 ---
