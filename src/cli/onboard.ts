@@ -16,7 +16,7 @@ import { Command } from "commander";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { onboardCodebase } from "../pipeline/onboard.js";
-import { resolveProviders } from "../llm/config.js";
+import { resolveProviders, type ProviderMode } from "../llm/config.js";
 import { gateProvider, type GatedProvider } from "../safety/egress-gate.js";
 import { resolveScanner } from "../safety/secret-scan.js";
 import { TreeSitterParser } from "../ingest/parser.js";
@@ -36,10 +36,15 @@ export function registerOnboardCommand(program: Command): void {
     .argument("<pathOrUrl>", "local path or repo URL to onboard")
     .description("Analyze a codebase and build its learning corpus")
     .option("--db <path>", "explicit Store DB path (defaults to ./.tutor/corpus.db)")
-    .action(async (pathOrUrl: string, opts: { db?: string }) => {
+    .option(
+      "--provider <cli|api>",
+      "LLM backing: 'cli' uses your claude+codex logins (no keys); 'api' uses ANTHROPIC_API_KEY+OPENAI_API_KEY",
+      "cli",
+    )
+    .action(async (pathOrUrl: string, opts: { db?: string; provider: ProviderMode }) => {
       // Builder egress is ALWAYS gated (secret-scan + redaction + datamarking);
       // the pipeline only ever holds the wrapped provider — never the raw adapter.
-      const { builder } = resolveProviders();
+      const { builder } = resolveProviders(process.env, console.warn, opts.provider);
       const gatedBuilder: GatedProvider = gateProvider(builder, {
         scannerFactory: resolveScanner,
       });

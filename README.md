@@ -30,7 +30,31 @@ code.
 
 - Node ≥ 22 (developed on 24)
 - `gitleaks` on PATH recommended for secret scanning (falls back to `secretlint`)
-- Two LLM API keys via environment: `ANTHROPIC_API_KEY` (builder), `OPENAI_API_KEY` (grader)
+- LLMs come from one of two backings (see below) — by default, **no API keys**
+
+## Running without API keys
+
+Every command takes `--provider <cli|api>` (default `cli`):
+
+- `--provider cli` (default) routes LLM calls through your already-authenticated
+  `claude` and `codex` CLIs — **no API keys**. `claude` is the builder
+  (anthropic family); `codex` is the grader (openai family), preserving the
+  builder≠grader two-family split. Just be logged in:
+
+  ```bash
+  claude   # ensure you're signed in
+  codex    # ensure you're signed in
+  pnpm dev -- onboard <path>          # --provider cli is the default
+  ```
+
+- `--provider api` uses the vendor SDKs and requires two keys via environment:
+  `ANTHROPIC_API_KEY` (builder) and `OPENAI_API_KEY` (grader). You can also set
+  `TUTOR_PROVIDER=api` instead of passing the flag. The keys are easiest to
+  inject with Doppler:
+
+  ```bash
+  doppler run -- pnpm dev -- onboard <path> --provider api
+  ```
 
 ## Development
 

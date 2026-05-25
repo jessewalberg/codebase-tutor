@@ -16,7 +16,7 @@ import { Command } from "commander";
 import { input } from "@inquirer/prompts";
 import { runExam, type ExamDeps, type ExamIO } from "../exam/exam.js";
 import { gateProvider, type GatedProvider } from "../safety/egress-gate.js";
-import { resolveProviders } from "../llm/config.js";
+import { resolveProviders, type ProviderMode } from "../llm/config.js";
 import { resolveScanner } from "../safety/secret-scan.js";
 import type { Store } from "../store/store.js";
 import type { Rubric } from "../rubric/types.js";
@@ -53,11 +53,12 @@ export interface ExamCorpus {
 /** Assemble the gated grader + console IO and run the exam over a loaded corpus. */
 export async function examAction(
   corpus: ExamCorpus,
+  opts: { provider?: ProviderMode } = {},
   io: ExamIO = createConsoleExamIO(),
 ): Promise<void> {
   // Grader egress is always gated (datamarking + secret-scan + redaction); the
   // exam only ever holds the wrapped provider — never the raw adapter.
-  const { grader } = resolveProviders();
+  const { grader } = resolveProviders(process.env, console.warn, opts.provider);
   const gatedGrader: GatedProvider = gateProvider(grader, {
     scannerFactory: resolveScanner,
   });
@@ -80,7 +81,12 @@ export function registerExamCommand(
   program
     .command("exam")
     .description("A full closed-book mock interview + predicted readiness verdict")
-    .action(async () => {
+    .option(
+      "--provider <cli|api>",
+      "LLM backing: 'cli' uses your claude+codex logins (no keys); 'api' uses ANTHROPIC_API_KEY+OPENAI_API_KEY",
+      "cli",
+    )
+    .action(async (opts: { provider: ProviderMode }) => {
       // The corpus comes from an onboarded target's Store. Without one there is
       // nothing to examine — refuse clearly instead of inventing a corpus.
       const corpus = loadCorpus();
@@ -91,6 +97,6 @@ export function registerExamCommand(
         process.exitCode = 1;
         return;
       }
-      await examAction(corpus);
+      await examAction(corpus, { provider: opts.provider });
     });
 }

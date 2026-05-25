@@ -18,7 +18,7 @@ import {
   type SessionIO,
 } from "../interviewer/session.js";
 import { gateProvider, type GatedProvider } from "../safety/egress-gate.js";
-import { resolveProviders } from "../llm/config.js";
+import { resolveProviders, type ProviderMode } from "../llm/config.js";
 import { resolveScanner } from "../safety/secret-scan.js";
 import type { Store } from "../store/store.js";
 import type { Rubric } from "../rubric/types.js";
@@ -54,12 +54,12 @@ export interface SparCorpus {
 /** Assemble the gated grader + console IO and run the loop over a loaded corpus. */
 export async function sparAction(
   corpus: SparCorpus,
-  opts: { maxTopics?: number },
+  opts: { maxTopics?: number; provider?: ProviderMode },
   io: SessionIO = createConsoleIO(),
 ): Promise<void> {
   // Grader egress is always gated (datamarking + secret-scan + redaction); the
   // loop only ever holds the wrapped provider — never the raw adapter.
-  const { grader } = resolveProviders();
+  const { grader } = resolveProviders(process.env, console.warn, opts.provider);
   const gatedGrader: GatedProvider = gateProvider(grader, {
     scannerFactory: resolveScanner,
   });
@@ -86,7 +86,12 @@ export function registerSparCommand(
       "A sparring session: explain a concept, get graded, get pushed with follow-ups",
     )
     .option("-n, --max-topics <n>", "cap the number of topics this session", (v) => Number(v))
-    .action(async (opts: { maxTopics?: number }) => {
+    .option(
+      "--provider <cli|api>",
+      "LLM backing: 'cli' uses your claude+codex logins (no keys); 'api' uses ANTHROPIC_API_KEY+OPENAI_API_KEY",
+      "cli",
+    )
+    .action(async (opts: { maxTopics?: number; provider: ProviderMode }) => {
       // The corpus comes from an onboarded target's Store. Without one there is
       // nothing to spar over — refuse clearly instead of inventing a corpus.
       const corpus = loadCorpus();
