@@ -59,13 +59,16 @@ export interface BuildExpeditionDeps {
 }
 
 /**
- * The per-topic structured-output contract. `driftNote` is required by the
- * model only when `drift` is true; host code drops it when `drift` is false so
- * the public shape stays clean (exactOptionalPropertyTypes-safe).
+ * The per-topic structured-output contract. Only `narrative` is essential; the
+ * model reliably returns it. `drift` is a flag the model frequently omits when
+ * there's no doc/code conflict, so it defaults to `false` rather than being
+ * required (a missing flag must not fail the whole onboard) — and host code
+ * ignores it anyway unless a `docClaim` was provided. `driftNote` accompanies a
+ * true `drift`; host code drops it when `drift` is false (exactOptionalPropertyTypes-safe).
  */
 const topicSchema = z.object({
   narrative: z.string().min(1),
-  drift: z.boolean(),
+  drift: z.boolean().optional().default(false),
   driftNote: z.string().optional(),
 });
 
@@ -125,7 +128,7 @@ export async function buildExpedition(
       symbols: input.stop.symbols,
       narrative: value.narrative,
       // Drift is only meaningful when there was a doc claim to disagree with.
-      drift: input.docClaim !== undefined && value.drift,
+      drift: input.docClaim !== undefined && value.drift === true,
     };
     if (topic.drift && value.driftNote !== undefined) {
       topic.driftNote = value.driftNote;
