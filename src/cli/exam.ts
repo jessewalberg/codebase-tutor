@@ -1,0 +1,96 @@
+/**
+ * `tutor exam` — thin commander wiring for exam mode (U12).
+ *
+ * WIRE-UP ONLY: all exam behavior lives in {@link ../exam/exam.ts}. Here we
+ * construct the production {@link ExamIO} (wrapping `@inquirer/prompts`) and a
+ * GATE-WRAPPED grader, then delegate to `runExam`. Loading the per-target corpus
+ * (validated rubrics + expedition order + Store) is the onboarding pipeline's
+ * job; the top-level orchestrator wires those sources in. Until then this command
+ * refuses clearly rather than fabricating a corpus — mirroring `spar`.
+ *
+ * The exam itself is gated on the U10 exam-unlock threshold INSIDE `runExam`; a
+ * locked exam surfaces "locked" and runs nothing.
+ */
+
+import { Command } from "commander";
+import { input } from "@inquirer/prompts";
+import { runExam, type ExamDeps, type ExamIO } from "../exam/exam.js";
+import { gateProvider, type GatedProvider } from "../safety/egress-gate.js";
+import { resolveProviders } from "../llm/config.js";
+import { resolveScanner } from "../safety/secret-scan.js";
+import type { Store } from "../store/store.js";
+import type { Rubric } from "../rubric/types.js";
+import type { ExpeditionStop } from "../ingest/expedition-order.js";
+
+/**
+ * The production interactive IO: free-text answers via `@inquirer/prompts`'
+ * `input`, output via `console.log`. Tests inject a scripted IO instead and
+ * never reach this.
+ */
+export function createConsoleExamIO(): ExamIO {
+  return {
+    async ask(prompt: string, _topicId: string): Promise<string> {
+      return input({ message: prompt });
+    },
+    print(msg: string): void {
+      console.log(msg);
+    },
+  };
+}
+
+/**
+ * The corpus an onboarded target supplies: a Store + validated rubrics +
+ * expedition order. The onboarding pipeline (U3–U7) persists these; the
+ * orchestrator loads them and hands them here. Until that seam is wired,
+ * `loadCorpus` returns `null`.
+ */
+export interface ExamCorpus {
+  store: Store;
+  rubrics: Map<string, Rubric>;
+  expedition: ExpeditionStop[];
+}
+
+/** Assemble the gated grader + console IO and run the exam over a loaded corpus. */
+export async function examAction(
+  corpus: ExamCorpus,
+  io: ExamIO = createConsoleExamIO(),
+): Promise<void> {
+  // Grader egress is always gated (datamarking + secret-scan + redaction); the
+  // exam only ever holds the wrapped provider — never the raw adapter.
+  const { grader } = resolveProviders();
+  const gatedGrader: GatedProvider = gateProvider(grader, {
+    scannerFactory: resolveScanner,
+  });
+
+  const deps: ExamDeps = {
+    store: corpus.store,
+    grader: gatedGrader,
+    expedition: corpus.expedition,
+    rubrics: corpus.rubrics,
+    io,
+  };
+  await runExam(deps);
+}
+
+/** Register the `exam` command on a commander program. */
+export function registerExamCommand(
+  program: Command,
+  loadCorpus: () => ExamCorpus | null,
+): void {
+  program
+    .command("exam")
+    .description("A full closed-book mock interview + predicted readiness verdict")
+    .action(async () => {
+      // The corpus comes from an onboarded target's Store. Without one there is
+      // nothing to examine — refuse clearly instead of inventing a corpus.
+      const corpus = loadCorpus();
+      if (corpus === null) {
+        console.error(
+          "exam: no onboarded corpus found. Run `tutor onboard <path|url>` first.",
+        );
+        process.exitCode = 1;
+        return;
+      }
+      await examAction(corpus);
+    });
+}
