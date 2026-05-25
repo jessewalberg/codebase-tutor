@@ -28,7 +28,7 @@ code.
 
 ## Requirements
 
-- Node ≥ 22 (developed on 24)
+- Node ≥ 22.13 (stable `node:sqlite`; developed on 24)
 - `gitleaks` on PATH recommended for secret scanning (falls back to `secretlint`)
 - LLMs come from one of two backings (see below) — by default, **no API keys**
 

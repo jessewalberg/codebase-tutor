@@ -92,7 +92,7 @@ This plan implements origin requirements R1–R15 and R17–R20; R16 (the intera
 ## Context & Research
 
 ### Relevant Code and Patterns
-- Greenfield — no in-repo patterns to mirror. First onboarded *target* is Meridian (`/Volumes/home-ext/projects/peak6`), whose rich docs/ADRs make it a favorable first case and the source for the expedition spine.
+- Greenfield — no in-repo patterns to mirror. First onboarded *target* is Meridian (`<path-to-meridian>`), whose rich docs/ADRs make it a favorable first case and the source for the expedition spine.
 
 ### Institutional Learnings
 - **Boundary-testing learning (Meridian U20):** green CI hid 4 P0 deploy defects because tests mocked the boundary. Analog: a green exam-mode score that mocks the real-interview boundary — hence R15's external-human-interview gate (U14).

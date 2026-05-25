@@ -35,10 +35,10 @@ told you that you were ready when you were not. That signal is the whole point.
 
 ## Step 1 — Meridian first-run (the v1 proof)
 
-Meridian (`/Volumes/home-ext/projects/peak6`) is the first onboarded target; its
+Meridian (`<path-to-meridian>`) is the first onboarded target; its
 rich docs/ADRs make it a favorable first case.
 
-1. `tutor onboard /Volumes/home-ext/projects/peak6` — clone/read, scan + redact,
+1. `tutor onboard <path-to-meridian>` — clone/read, scan + redact,
    build the gated corpus (glossary, expedition order, why-bank, citation-backed
    rubric).
 2. `tutor spar` — complete the interviewer loop until readiness unlocks the exam.
