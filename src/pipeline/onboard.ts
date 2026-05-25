@@ -16,8 +16,8 @@
  */
 
 import { resolveSource, type CloneFn, type ResolvedSource } from "../ingest/source.js";
+import { enumerateSourceFiles, type SourceFile } from "../ingest/walk.js";
 import {
-  EXTENSION_TO_LANGUAGE,
   type Parser,
   type ParsedFile,
 } from "../ingest/parser.js";
@@ -56,14 +56,8 @@ import { persistCorpus, type CorpusBundle } from "../corpus/persist.js";
 import { EXAM_PREDICTION_ID } from "../exam/exam.js";
 import { INTERVIEW_LOG_ID } from "../exam/interview-log.js";
 
-/** One source file read from the resolved target root. */
-export interface SourceFile {
-  /** Repo-relative path (the stable topic/citation key). */
-  path: string;
-  /** Language id (see {@link EXTENSION_TO_LANGUAGE}); "unknown" when unmapped. */
-  language: string;
-  source: string;
-}
+/** One source file read from the resolved target root (re-exported from the walker). */
+export type { SourceFile };
 
 /** Reads the ingestable source files under a resolved root. Injectable seam. */
 export type ReadFilesFn = (root: string) => Promise<SourceFile[]>;
@@ -133,47 +127,38 @@ const DEFAULT_TOKEN_BUDGET = 100_000;
 const FALLBACK_TOP_TAGS = 10;
 
 /**
- * Default filesystem file reader: walk `root`, read text files whose extension
- * maps to a known grammar, and tag each with its language id. Lazily imports
- * `node:fs` so tests that inject a synthetic reader never touch the disk.
+ * Default filesystem file reader: delegate to {@link enumerateSourceFiles},
+ * which prefers `git ls-files` (gitignore-aware) and otherwise recursively walks
+ * while skipping the ignore set (node_modules / dist / .venv / __pycache__ / …).
+ * Only real source (known grammar) plus a few domain-inference docs are returned,
+ * bounded by the file/byte caps. Synthetic readers can still be injected for tests.
  */
-const defaultReadFiles: ReadFilesFn = async (root) => {
-  const { readdir, readFile } = await import("node:fs/promises");
-  const { join, relative, extname } = await import("node:path");
-
-  const out: SourceFile[] = [];
-  async function walk(dir: string): Promise<void> {
-    const entries = await readdir(dir, { withFileTypes: true });
-    for (const entry of entries) {
-      const full = join(dir, entry.name);
-      if (entry.isDirectory()) {
-        if (entry.name === "node_modules" || entry.name === ".git") continue;
-        await walk(full);
-        continue;
-      }
-      const language = EXTENSION_TO_LANGUAGE[extname(entry.name)];
-      if (language === undefined) continue;
-      // A single unreadable file (permission denied, vanished mid-walk, a
-      // symlink to nowhere) must NOT abort the whole onboarding — skip it with a
-      // warning and keep ingesting the rest.
-      let source: string;
-      try {
-        source = await readFile(full, "utf8");
-      } catch (cause) {
-        const reason = cause instanceof Error ? cause.message : String(cause);
-        console.warn(`onboard: skipping unreadable file ${full}: ${reason}`);
-        continue;
-      }
-      out.push({ path: relative(root, full), language, source });
-    }
-  }
-  await walk(root);
-  return out;
-};
+const defaultReadFiles: ReadFilesFn = (root) => enumerateSourceFiles(root);
 
 /** Parse every source file through the injected parser. */
 function parseAll(parser: Parser, files: SourceFile[]): ParsedFile[] {
   return files.map((f) => parser.parse(f));
+}
+
+/** A parser that can asynchronously pre-load (warm) grammars before sync parsing. */
+interface WarmableParser {
+  init(languages?: Iterable<string>): Promise<void>;
+}
+
+function isWarmable(parser: Parser): parser is Parser & WarmableParser {
+  return typeof (parser as Partial<WarmableParser>).init === "function";
+}
+
+/**
+ * If the injected parser supports async grammar warm-up, pre-compile exactly
+ * the languages present in the read files. Synthetic test parsers (no `init`)
+ * are left untouched. Kept off the `Parser` port so the synchronous contract is
+ * unchanged (Interface Segregation).
+ */
+async function warmParser(parser: Parser, files: SourceFile[]): Promise<void> {
+  if (!isWarmable(parser)) return;
+  const languages = new Set(files.map((f) => f.language));
+  await parser.init(languages);
 }
 
 /** Salient project-coined symbol names from the budget-selected ranked tags. */
@@ -214,6 +199,11 @@ export async function onboardCodebase(
 
   // 2. Read + parse the source files.
   const files = await readFiles(resolved.root);
+  // Warm the parser's grammars for exactly the languages we actually read
+  // BEFORE the synchronous parse pass. The `Parser` port stays synchronous; a
+  // tree-sitter-backed parser exposes an async `init(languages)` warm-up that we
+  // detect by duck typing (synthetic test parsers omit it and are used as-is).
+  await warmParser(deps.parser, files);
   const parsed = parseAll(deps.parser, files);
   const codeMap = codeMapFromParsedFiles(parsed);
   const srcByPath = sourceByPath(files);
