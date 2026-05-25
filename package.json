@@ -5,7 +5,7 @@
   "type": "module",
   "description": "Interview-grade fluency on any codebase — a standalone CLI that onboards a codebase, builds a citation-backed corpus, and drills you through a graded interviewer loop.",
   "engines": {
-    "node": ">=22"
+    "node": ">=22.13"
   },
   "bin": {
     "tutor": "./dist/cli/index.js"

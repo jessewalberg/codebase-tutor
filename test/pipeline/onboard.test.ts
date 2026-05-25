@@ -15,6 +15,16 @@ import { onboardCodebase } from "../../src/pipeline/onboard.js";
 import { loadCorpus } from "../../src/corpus/persist.js";
 import type { ParsedFile, Parser } from "../../src/ingest/parser.js";
 import { cardIdForTerm } from "../../src/retention/deck.js";
+import {
+  EXAM_PREDICTION_ID,
+  readStoredPrediction,
+  type StoredExamPrediction,
+} from "../../src/exam/exam.js";
+import {
+  INTERVIEW_LOG_ID,
+  logInterview,
+  readInterviewLog,
+} from "../../src/exam/interview-log.js";
 
 /**
  * A scripted builder that routes each structured call to a canned JSON payload
@@ -201,6 +211,54 @@ describe("pipeline/onboard — end-to-end onboarding (integration)", () => {
     const store = openStore(":memory:");
     try {
       expect(loadCorpus(store)).toBeNull();
+    } finally {
+      store.close();
+    }
+  });
+
+  it("clears a PRIOR corpus's exam prediction + human interview on re-onboard (state hygiene)", async () => {
+    const store: Store = openStore(":memory:");
+    try {
+      // Simulate a previous corpus having been examined + interviewed.
+      const stalePrediction: StoredExamPrediction = {
+        kind: "exam-prediction",
+        ready: true,
+        topics: [{ topicId: "old", outcome: "passing", unsatisfied: [] }],
+        predictedAt: 1,
+      };
+      store.corpus.upsert({
+        id: EXAM_PREDICTION_ID,
+        title: JSON.stringify(stalePrediction),
+        kind: "qa",
+      });
+      logInterview(store, { outcome: "pass", at: 2 });
+      expect(readStoredPrediction(store)).not.toBeNull();
+      expect(readInterviewLog(store)).not.toBeNull();
+
+      // Re-onboard a DIFFERENT corpus into the same DB.
+      await onboardCodebase("/synthetic/target", {
+        builder: gateProvider(new ScriptedBuilder(), { scanner: fakeScanner }),
+        store,
+        parser: syntheticParser(),
+        resolveSourceFn: async (input) => ({
+          root: "/synthetic/target",
+          origin: "local",
+          input,
+          ephemeral: false,
+        }),
+        readFiles: async () => SOURCE_FILES,
+        confirmDomain: async (d) => ({ confirmed: true, domain: d.domain }),
+        now: () => 1_700_000_000_000,
+      });
+
+      // The stale prediction + interview must be GONE so evaluateV1Done can't
+      // declare the new corpus done off the old corpus's signals.
+      expect(store.corpus.get(EXAM_PREDICTION_ID)).toBeUndefined();
+      expect(store.corpus.get(INTERVIEW_LOG_ID)).toBeUndefined();
+      expect(readStoredPrediction(store)).toBeNull();
+      expect(readInterviewLog(store)).toBeNull();
+      // The new corpus is present.
+      expect(loadCorpus(store)).not.toBeNull();
     } finally {
       store.close();
     }

@@ -73,6 +73,8 @@ export interface CorpusRepository {
   upsert(item: CorpusItem): void;
   get(id: string): CorpusItem | undefined;
   list(): CorpusItem[];
+  /** Remove a row by id. No-op when the id is absent. */
+  delete(id: string): void;
 }
 
 export interface ProfileRepository {
@@ -109,5 +111,12 @@ export interface Store {
   readonly weakSpots: WeakSpotRepository;
   readonly readiness: ReadinessRepository;
   readonly srs: SrsRepository;
+  /**
+   * Run `fn` inside a single transaction: its writes commit atomically on a
+   * normal return, and roll back entirely if `fn` throws (the error propagates).
+   * Used to keep multi-step persistence (e.g. persist corpus + seed deck) from
+   * leaving a half-written DB. Nested calls are not supported.
+   */
+  transaction<T>(fn: () => T): T;
   close(): void;
 }

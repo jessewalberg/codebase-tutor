@@ -33,6 +33,7 @@
  * Store schema and without clobbering the learner-profile display name.
  */
 
+import { z } from "zod";
 import type { Store } from "../store/store.js";
 import type { LLMProvider } from "../llm/provider.js";
 import type { Rubric } from "../rubric/types.js";
@@ -40,6 +41,7 @@ import type { ExpeditionStop } from "../ingest/expedition-order.js";
 import type { TopicOutcome } from "../grader/compose.js";
 import { gradeAnswer } from "../grader/grade.js";
 import { isExamUnlocked } from "../readiness/score.js";
+import { readOpaqueDoc, storeOpaqueDoc, type OpaqueDocSpec } from "../store/opaque-doc.js";
 
 /**
  * The injectable interactive boundary for the exam. Mirrors the U9 session IO
@@ -113,6 +115,27 @@ export interface StoredExamPrediction {
   predictedAt: number;
 }
 
+/** Zod schema for one persisted per-topic exam result. */
+const examTopicResultSchema = z.object({
+  topicId: z.string(),
+  outcome: z.enum(["passing", "incomplete"]),
+  unsatisfied: z.array(z.number()),
+}) satisfies z.ZodType<ExamTopicResult>;
+
+/** Zod schema the persisted prediction is validated against (drift = loud). */
+const storedExamPredictionSchema = z.object({
+  kind: z.literal("exam-prediction"),
+  ready: z.boolean(),
+  topics: z.array(examTopicResultSchema),
+  predictedAt: z.number(),
+}) satisfies z.ZodType<StoredExamPrediction>;
+
+const EXAM_PREDICTION_SPEC: OpaqueDocSpec<StoredExamPrediction> = {
+  id: EXAM_PREDICTION_ID,
+  kind: "qa",
+  schema: storedExamPredictionSchema,
+};
+
 /**
  * Build the closed-book topic queue from the expedition order: each stop's
  * `file` is its topic id, de-duplicated, keeping only stops that have a rubric.
@@ -130,38 +153,20 @@ function examQueue(deps: ExamDeps): string[] {
 }
 
 /**
- * Persist the predicted verdict as an OPAQUE JSON corpus row. Uses only an
- * existing Store method (`corpus.upsert`) and the reserved id — no schema change.
+ * Persist the predicted verdict as an OPAQUE JSON corpus row under the reserved
+ * id — no schema change. Validates against the schema before writing.
  */
 function persistPrediction(store: Store, prediction: StoredExamPrediction): void {
-  store.corpus.upsert({
-    id: EXAM_PREDICTION_ID,
-    title: JSON.stringify(prediction),
-    kind: "qa",
-  });
+  storeOpaqueDoc(store, EXAM_PREDICTION_SPEC, prediction);
 }
 
 /**
  * Read back a previously-persisted exam prediction, or `null` if none exists.
- * Pure with respect to the Store (a single read). Defensive against a corrupt
- * or non-prediction row under the reserved id.
+ * A row that parses but fails the schema throws {@link OpaqueDocDriftError}
+ * (drift is loud, not silently `null`).
  */
 export function readStoredPrediction(store: Store): StoredExamPrediction | null {
-  const row = store.corpus.get(EXAM_PREDICTION_ID);
-  if (row === undefined) return null;
-  try {
-    const parsed: unknown = JSON.parse(row.title);
-    if (
-      typeof parsed === "object" &&
-      parsed !== null &&
-      (parsed as { kind?: unknown }).kind === "exam-prediction"
-    ) {
-      return parsed as StoredExamPrediction;
-    }
-  } catch {
-    return null;
-  }
-  return null;
+  return readOpaqueDoc(store, EXAM_PREDICTION_SPEC);
 }
 
 /**

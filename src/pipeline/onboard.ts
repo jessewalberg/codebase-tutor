@@ -53,6 +53,8 @@ import type { Rubric } from "../rubric/types.js";
 import { seedDeck } from "../retention/deck.js";
 import type { Store } from "../store/store.js";
 import { persistCorpus, type CorpusBundle } from "../corpus/persist.js";
+import { EXAM_PREDICTION_ID } from "../exam/exam.js";
+import { INTERVIEW_LOG_ID } from "../exam/interview-log.js";
 
 /** One source file read from the resolved target root. */
 export interface SourceFile {
@@ -123,6 +125,14 @@ export interface OnboardResult {
 const DEFAULT_TOKEN_BUDGET = 100_000;
 
 /**
+ * When even the single highest-ranked tag overflows the token budget,
+ * {@link selectWithinTokenBudget} returns []. We then include at most this many
+ * top-ranked tags — a bounded fallback that still surfaces the most-central
+ * context without sending the whole ranked list (which would ignore the budget).
+ */
+const FALLBACK_TOP_TAGS = 10;
+
+/**
  * Default filesystem file reader: walk `root`, read text files whose extension
  * maps to a known grammar, and tag each with its language id. Lazily imports
  * `node:fs` so tests that inject a synthetic reader never touch the disk.
@@ -143,11 +153,18 @@ const defaultReadFiles: ReadFilesFn = async (root) => {
       }
       const language = EXTENSION_TO_LANGUAGE[extname(entry.name)];
       if (language === undefined) continue;
-      out.push({
-        path: relative(root, full),
-        language,
-        source: await readFile(full, "utf8"),
-      });
+      // A single unreadable file (permission denied, vanished mid-walk, a
+      // symlink to nowhere) must NOT abort the whole onboarding — skip it with a
+      // warning and keep ingesting the rest.
+      let source: string;
+      try {
+        source = await readFile(full, "utf8");
+      } catch (cause) {
+        const reason = cause instanceof Error ? cause.message : String(cause);
+        console.warn(`onboard: skipping unreadable file ${full}: ${reason}`);
+        continue;
+      }
+      out.push({ path: relative(root, full), language, source });
     }
   }
   await walk(root);
@@ -205,7 +222,11 @@ export async function onboardCodebase(
   const graph = buildSymbolGraph(parsed);
   const ranked = rankTags(graph);
   const selected = selectWithinTokenBudget(ranked, tokenBudget);
-  const inBudget = selected.length > 0 ? selected : ranked;
+  // `selectWithinTokenBudget` returns [] when even the single top tag overflows
+  // the budget. Falling back to the ENTIRE ranked list would blow the budget we
+  // were asked to respect; instead fall back to a BOUNDED top subset so we still
+  // surface the most-central context without sending the whole repo.
+  const inBudget = selected.length > 0 ? selected : ranked.slice(0, FALLBACK_TOP_TAGS);
   const projectSymbols = projectSymbolsOf(inBudget);
 
   // 4. Infer the domain (gated builder; learner confirms a weak signal).
@@ -284,7 +305,14 @@ export async function onboardCodebase(
     rubrics.set(stop.file, rubric);
   }
 
-  // 11. PERSIST the corpus + seed the SRS deck from the glossary.
+  // 11. PERSIST the corpus + seed the SRS deck from the glossary — ATOMICALLY.
+  // A single transaction so a failure can't leave a half-written DB (a persisted
+  // corpus with no SRS deck, or vice versa).
+  //
+  // We also CLEAR the reserved exam-prediction + human-interview rows: those are
+  // learner state from a PRIOR corpus. Re-onboarding (a new/different corpus into
+  // the same DB path) must not let `evaluateV1Done` declare the new corpus "done"
+  // off a stale prediction/interview that was about the old corpus.
   const bundle: Omit<CorpusBundle, "store"> = {
     domain,
     industry,
@@ -294,8 +322,12 @@ export async function onboardCodebase(
     whyBank,
     rubrics,
   };
-  persistCorpus(deps.store, bundle);
-  const cardsSeeded = seedDeck(glossary.terms, deps.store, now());
+  const cardsSeeded = deps.store.transaction(() => {
+    deps.store.corpus.delete(EXAM_PREDICTION_ID);
+    deps.store.corpus.delete(INTERVIEW_LOG_ID);
+    persistCorpus(deps.store, bundle);
+    return seedDeck(glossary.terms, deps.store, now());
+  });
 
   return {
     domain,

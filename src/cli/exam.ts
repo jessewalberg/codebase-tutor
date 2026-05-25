@@ -97,6 +97,11 @@ export function registerExamCommand(
         process.exitCode = 1;
         return;
       }
-      await examAction(corpus, { provider: opts.provider });
+      // Always close the corpus Store, even if the exam throws (match onboard).
+      try {
+        await examAction(corpus, { provider: opts.provider });
+      } finally {
+        corpus.store.close();
+      }
     });
 }

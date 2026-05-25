@@ -71,6 +71,56 @@ describe("SqliteStore — SRS due query", () => {
   });
 });
 
+describe("SqliteStore — corpus delete", () => {
+  it("removes a row by id; deleting an absent id is a no-op", () => {
+    const store = freshMemoryStore();
+    try {
+      store.corpus.upsert({ id: "x", title: "doc", kind: "qa" });
+      expect(store.corpus.get("x")).toBeDefined();
+      store.corpus.delete("x");
+      expect(store.corpus.get("x")).toBeUndefined();
+      // No-op for an absent id.
+      expect(() => store.corpus.delete("never-existed")).not.toThrow();
+    } finally {
+      store.close();
+    }
+  });
+});
+
+describe("SqliteStore — transaction", () => {
+  it("commits all writes on a normal return", () => {
+    const store = freshMemoryStore();
+    try {
+      const out = store.transaction(() => {
+        store.corpus.upsert({ id: "a", title: "A", kind: "topic" });
+        store.corpus.upsert({ id: "b", title: "B", kind: "topic" });
+        return 2;
+      });
+      expect(out).toBe(2);
+      expect(store.corpus.get("a")).toBeDefined();
+      expect(store.corpus.get("b")).toBeDefined();
+    } finally {
+      store.close();
+    }
+  });
+
+  it("rolls back ALL writes when the body throws (atomicity)", () => {
+    const store = freshMemoryStore();
+    try {
+      expect(() =>
+        store.transaction(() => {
+          store.corpus.upsert({ id: "a", title: "A", kind: "topic" });
+          throw new Error("boom");
+        }),
+      ).toThrow("boom");
+      // The first write must NOT have committed.
+      expect(store.corpus.get("a")).toBeUndefined();
+    } finally {
+      store.close();
+    }
+  });
+});
+
 describe("SqliteStore — migrations", () => {
   it("runs migrations idempotently; re-opening a file DB is a no-op", () => {
     const dir = mkdtempSync(join(tmpdir(), "tutor-store-"));

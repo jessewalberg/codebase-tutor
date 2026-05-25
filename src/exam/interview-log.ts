@@ -21,8 +21,10 @@
  * the very self-certification circularity the gate exists to break.
  */
 
+import { z } from "zod";
 import type { Store } from "../store/store.js";
 import type { StoredExamPrediction } from "./exam.js";
+import { readOpaqueDoc, storeOpaqueDoc, type OpaqueDocSpec } from "../store/opaque-doc.js";
 
 /**
  * Reserved corpus-row id the human-interview outcome is persisted under. Distinct
@@ -58,6 +60,25 @@ export interface StoredInterviewLog {
 }
 
 /**
+ * Zod schema the persisted interview log is validated against (drift = loud).
+ * Cast to `ZodType<StoredInterviewLog>`: Zod's `.optional()` infers `notes:
+ * string | undefined`, which `exactOptionalPropertyTypes` rejects against the
+ * `notes?: string` interface; the runtime shape is identical.
+ */
+const storedInterviewLogSchema = z.object({
+  kind: z.literal("human-interview"),
+  outcome: z.enum(["pass", "fail"]),
+  notes: z.string().optional(),
+  at: z.number(),
+}) as unknown as z.ZodType<StoredInterviewLog>;
+
+const INTERVIEW_LOG_SPEC: OpaqueDocSpec<StoredInterviewLog> = {
+  id: INTERVIEW_LOG_ID,
+  kind: "qa",
+  schema: storedInterviewLogSchema,
+};
+
+/**
  * Whether the exam's prediction matched the real interview, and — when it did
  * not — which DIRECTION the miscalibration ran. `false-ready` is the dangerous
  * one (the tool said you were ready and the human said you were not).
@@ -85,34 +106,16 @@ export function logInterview(store: Store, input: InterviewInput): void {
       ? { kind: "human-interview", outcome: input.outcome, at: input.at }
       : { kind: "human-interview", outcome: input.outcome, notes: input.notes, at: input.at };
 
-  store.corpus.upsert({
-    id: INTERVIEW_LOG_ID,
-    title: JSON.stringify(record),
-    kind: "qa",
-  });
+  storeOpaqueDoc(store, INTERVIEW_LOG_SPEC, record);
 }
 
 /**
  * Read back a previously-logged human-interview outcome, or `null` if none
- * exists. Defensive against a corrupt or non-interview row under the reserved id
- * (mirrors `readStoredPrediction`).
+ * exists. A row that parses but fails the schema throws {@link OpaqueDocDriftError}
+ * (drift is loud, not silently `null`).
  */
 export function readInterviewLog(store: Store): StoredInterviewLog | null {
-  const row = store.corpus.get(INTERVIEW_LOG_ID);
-  if (row === undefined) return null;
-  try {
-    const parsed: unknown = JSON.parse(row.title);
-    if (
-      typeof parsed === "object" &&
-      parsed !== null &&
-      (parsed as { kind?: unknown }).kind === "human-interview"
-    ) {
-      return parsed as StoredInterviewLog;
-    }
-  } catch {
-    return null;
-  }
-  return null;
+  return readOpaqueDoc(store, INTERVIEW_LOG_SPEC);
 }
 
 /**

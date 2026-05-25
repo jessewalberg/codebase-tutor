@@ -195,6 +195,72 @@ describe("runSession — pause/resume preserves state (edge)", () => {
   });
 });
 
+describe("runSession — bluff-resistant probe fires per topic (R9, AE7)", () => {
+  it("fires a bluff-resistant probe on an incomplete topic alongside the gap follow-up", async () => {
+    const store = openStore(":memory:");
+    // Element 0 stays missing → the topic is incomplete and gets probed.
+    const io = scriptedIO(["a fluent but shallow answer", "still shallow", "and more"]);
+    const deps = baseDeps(io, store, gatedGrader([{ elementId: 0, status: "missing" }]), {
+      maxTopics: 1,
+      followupBudget: 2,
+    });
+    await runSession(deps);
+    store.close();
+
+    // A counterfactual-style bluff-resistant probe ("what breaks if ... NOT true")
+    // was asked in addition to the elicitation follow-up.
+    const questions = io.prints.filter((p) => p.trim().endsWith("?"));
+    const transcript = questions.join("\n").toLowerCase();
+    expect(transcript).toMatch(/what breaks|were not true|suppose/);
+  });
+
+  it("does not fire a probe when the topic is answered cleanly on the first pass", async () => {
+    const store = openStore(":memory:");
+    const io = scriptedIO(["a complete, correct answer"]);
+    const deps = baseDeps(io, store, gatedGrader([{ elementId: 0, status: "present" }]), {
+      maxTopics: 1,
+    });
+    await runSession(deps);
+    store.close();
+
+    const questions = io.prints.filter((p) => p.trim().endsWith("?"));
+    // Only the initial question — a passing topic earns no probe.
+    expect(questions.length).toBe(1);
+  });
+});
+
+describe("runSession — readiness uses the scoreTopic formula (R11, U10)", () => {
+  it("a cold, fully-covered topic is mastered with score 1 (not the old 0.3/1.0 placeholder)", async () => {
+    const store = openStore(":memory:");
+    const io = scriptedIO(["a complete cold answer"]);
+    const deps = baseDeps(io, store, gatedGrader([{ elementId: 0, status: "present" }]), {
+      maxTopics: 1,
+    });
+    await runSession(deps);
+
+    const row = store.readiness.get("alpha");
+    expect(row).toBeDefined();
+    expect(row!.status).toBe("mastered");
+    expect(row!.score).toBe(1);
+    store.close();
+  });
+
+  it("a revealed topic is capped below mastery (status shaky, score <= REVEAL_CAP)", async () => {
+    const store = openStore(":memory:");
+    const io = scriptedIO(["I don't know"]);
+    const deps = baseDeps(io, store, gatedGrader([{ elementId: 0, status: "wrong" }]), {
+      maxTopics: 1,
+    });
+    await runSession(deps);
+
+    const row = store.readiness.get("alpha");
+    expect(row).toBeDefined();
+    expect(row!.status).toBe("shaky");
+    expect(row!.score).toBeLessThanOrEqual(0.5);
+    store.close();
+  });
+});
+
 describe("runSession — full session updates weak-spot log + readiness via the Store (integration)", () => {
   it("a complete answer raises readiness; covered topics get readiness rows", async () => {
     const store = openStore(":memory:");

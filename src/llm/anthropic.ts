@@ -11,7 +11,12 @@ import { coerceStructured, type StructuredResult } from "./structured.js";
 export interface AnthropicAdapterOptions {
   apiKey: string;
   model?: string;
+  /** Per-request SDK timeout (ms). Default {@link DEFAULT_SDK_TIMEOUT_MS}. */
+  timeout?: number;
 }
+
+/** Default SDK per-request timeout (ms) so a hung request can't wedge a run. */
+export const DEFAULT_SDK_TIMEOUT_MS = 60_000;
 
 /** Builder adapter (corpus + rubric). Default family for generation. */
 export class AnthropicProvider implements LLMProvider {
@@ -21,7 +26,10 @@ export class AnthropicProvider implements LLMProvider {
   private readonly model: string;
 
   constructor(opts: AnthropicAdapterOptions) {
-    this.client = new Anthropic({ apiKey: opts.apiKey });
+    this.client = new Anthropic({
+      apiKey: opts.apiKey,
+      timeout: opts.timeout ?? DEFAULT_SDK_TIMEOUT_MS,
+    });
     this.model = opts.model ?? "claude-opus-4-7";
   }
 

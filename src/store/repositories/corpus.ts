@@ -6,6 +6,7 @@ export class SqliteCorpusRepository implements CorpusRepository {
   private readonly upsertStmt;
   private readonly getStmt;
   private readonly listStmt;
+  private readonly deleteStmt;
 
   constructor(db: DatabaseSync) {
     this.upsertStmt = db.prepare(
@@ -14,6 +15,7 @@ export class SqliteCorpusRepository implements CorpusRepository {
     );
     this.getStmt = db.prepare(`SELECT id, title, kind FROM corpus_item WHERE id = ?`);
     this.listStmt = db.prepare(`SELECT id, title, kind FROM corpus_item ORDER BY id`);
+    this.deleteStmt = db.prepare(`DELETE FROM corpus_item WHERE id = ?`);
   }
 
   upsert(item: CorpusItem): void {
@@ -27,6 +29,10 @@ export class SqliteCorpusRepository implements CorpusRepository {
 
   list(): CorpusItem[] {
     return this.listStmt.all().map(toCorpusItem);
+  }
+
+  delete(id: string): void {
+    this.deleteStmt.run(id);
   }
 }
 

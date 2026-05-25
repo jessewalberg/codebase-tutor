@@ -1,6 +1,12 @@
 import { describe, it, expect } from "vitest";
 import { createEmptyCard } from "ts-fsrs";
-import { newCardState, review, type ReviewRating } from "../../src/retention/srs.js";
+import {
+  newCardState,
+  review,
+  isSrsCardState,
+  SrsStateCorruptError,
+  type ReviewRating,
+} from "../../src/retention/srs.js";
 
 const NOW = new Date("2026-05-24T12:00:00.000Z");
 
@@ -69,5 +75,26 @@ describe("retention/srs — wrapper over ts-fsrs", () => {
     // A never-reviewed empty card is due now or earlier.
     const empty = createEmptyCard(NOW);
     expect(empty.due.getTime()).toBeLessThanOrEqual(NOW.getTime());
+  });
+});
+
+describe("retention/srs — corrupt-state guard (robustness)", () => {
+  it("isSrsCardState accepts a valid card and a JSON round-tripped one", () => {
+    const state = newCardState(NOW);
+    expect(isSrsCardState(state)).toBe(true);
+    expect(isSrsCardState(JSON.parse(JSON.stringify(state)))).toBe(true);
+  });
+
+  it("isSrsCardState rejects non-objects and shapes missing scheduler fields", () => {
+    expect(isSrsCardState(null)).toBe(false);
+    expect(isSrsCardState("nope")).toBe(false);
+    expect(isSrsCardState({})).toBe(false);
+    // Has `due` but missing the numeric scheduler fields.
+    expect(isSrsCardState({ due: "2026-01-01T00:00:00Z" })).toBe(false);
+  });
+
+  it("review THROWS SrsStateCorruptError on a corrupt blob before ts-fsrs sees it", () => {
+    expect(() => review({ totally: "wrong" }, "good", NOW)).toThrow(SrsStateCorruptError);
+    expect(() => review(null, "good", NOW)).toThrow(/SRS state corrupt/);
   });
 });

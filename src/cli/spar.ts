@@ -102,6 +102,11 @@ export function registerSparCommand(
         process.exitCode = 1;
         return;
       }
-      await sparAction(corpus, opts);
+      // Always close the corpus Store, even if the session throws (match onboard).
+      try {
+        await sparAction(corpus, opts);
+      } finally {
+        corpus.store.close();
+      }
     });
 }

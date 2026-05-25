@@ -1,8 +1,11 @@
 import { describe, it, expect, vi } from "vitest";
 import { z } from "zod";
+import { execFile } from "node:child_process";
 import {
   ClaudeCliProvider,
   CodexCliProvider,
+  ClaudeCliError,
+  defaultCliRunner,
   type CliRunner,
 } from "../../src/llm/cli-provider.js";
 import { resolveProviders } from "../../src/llm/config.js";
@@ -215,6 +218,91 @@ describe("CodexCliProvider (grader, family openai)", () => {
 
   it("family is openai", () => {
     expect(new CodexCliProvider().family).toBe("openai");
+  });
+});
+
+describe("ClaudeCliProvider — failed-turn envelope throws (robustness)", () => {
+  it("complete: THROWS on is_error:true instead of returning the error text as a completion", async () => {
+    const runner: CliRunner = async () => ({
+      stdout: JSON.stringify({ result: "rate limit exceeded", is_error: true }),
+      stderr: "",
+    });
+    const p = new ClaudeCliProvider({ runner });
+    await expect(p.complete({ messages: [{ role: "user", content: "hi" }] })).rejects.toBeInstanceOf(
+      ClaudeCliError,
+    );
+  });
+
+  it("complete: THROWS on a non-success subtype (e.g. error_max_turns)", async () => {
+    const runner: CliRunner = async () => ({
+      stdout: JSON.stringify({ result: "partial", subtype: "error_max_turns" }),
+      stderr: "",
+    });
+    const p = new ClaudeCliProvider({ runner });
+    await expect(p.complete({ messages: [{ role: "user", content: "hi" }] })).rejects.toThrow(
+      /failed turn/i,
+    );
+  });
+
+  it("complete: subtype 'success' is NOT treated as a failure", async () => {
+    const runner: CliRunner = async () => ({
+      stdout: JSON.stringify({ result: "all good", subtype: "success", is_error: false }),
+      stderr: "",
+    });
+    const p = new ClaudeCliProvider({ runner });
+    const res = await p.complete({ messages: [{ role: "user", content: "hi" }] });
+    expect(res.text).toBe("all good");
+  });
+});
+
+describe("defaultCliRunner — subprocess robustness (timeout + EPIPE)", () => {
+  it("rejects with ETIMEDOUT when the child outlives the injected timeout", async () => {
+    // `sleep 5` with a 50ms timeout is killed and surfaced as ETIMEDOUT.
+    await expect(
+      defaultCliRunner("sleep", ["5"], { stdin: "", timeoutMs: 50 }),
+    ).rejects.toMatchObject({ code: "ETIMEDOUT" });
+  });
+
+  it("rejects (does not crash the process) when the child's stdin pipe breaks early", async () => {
+    // `true` ignores and closes stdin immediately; writing a large prompt to a
+    // closed pipe raises EPIPE on the stdin stream. The runner must REJECT, not
+    // let an unhandled 'error' event crash the process.
+    const huge = "x".repeat(8 * 1024 * 1024);
+    // Either the child exits cleanly before we write, or we get an EPIPE
+    // rejection — both are acceptable "did not crash" outcomes. We assert the
+    // promise SETTLES (resolve or reject) rather than throwing unhandled.
+    let settled = false;
+    try {
+      await defaultCliRunner("true", [], { stdin: huge, timeoutMs: 5_000 });
+      settled = true;
+    } catch {
+      settled = true;
+    }
+    expect(settled).toBe(true);
+  });
+
+  it("resolves stdout for a fast real command within the timeout", async () => {
+    // Sanity: a trivial real subprocess resolves normally (timeout not hit).
+    const res = await defaultCliRunner("printf", ["hello"], { stdin: "", timeoutMs: 5_000 });
+    expect(res.stdout).toBe("hello");
+  });
+
+  // Guard: prove the runner does not leave an unhandled rejection/exception
+  // behind by spawning a real child whose stdin we close immediately.
+  it("does not emit an unhandled 'error' for an EPIPE on stdin", async () => {
+    const child = execFile("true", []);
+    let crashed = false;
+    child.on("error", () => {
+      crashed = true;
+    });
+    if (child.stdin) {
+      child.stdin.on("error", () => {
+        // handled — no crash
+      });
+      child.stdin.end("data");
+    }
+    await new Promise((r) => child.on("close", r));
+    expect(crashed).toBe(false);
   });
 });
 

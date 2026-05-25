@@ -1,20 +1,34 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { NewWeakSpot, WeakSpotEntry, WeakSpotRepository } from "../store.js";
 
+const SELECT_COLS = "SELECT id, topic_id, reason, created_at, resolved FROM weak_spot";
+const ORDER = "ORDER BY created_at, id";
+
 /** Weak-spot log: append-only entries that the interviewer resurfaces as interrupts. */
 export class SqliteWeakSpotRepository implements WeakSpotRepository {
   private readonly insertStmt;
   private readonly getStmt;
   private readonly resolveStmt;
+  // The four `list` variants are a fixed, small set — prepare them ONCE in the
+  // constructor rather than `db.prepare()` per call (statement caching).
+  private readonly listAllStmt;
+  private readonly listUnresolvedStmt;
+  private readonly listByTopicStmt;
+  private readonly listByTopicUnresolvedStmt;
 
   constructor(private readonly db: DatabaseSync) {
     this.insertStmt = db.prepare(
       `INSERT INTO weak_spot (topic_id, reason, created_at, resolved) VALUES (?, ?, ?, 0)`,
     );
-    this.getStmt = db.prepare(
-      `SELECT id, topic_id, reason, created_at, resolved FROM weak_spot WHERE id = ?`,
-    );
+    this.getStmt = db.prepare(`${SELECT_COLS} WHERE id = ?`);
     this.resolveStmt = db.prepare(`UPDATE weak_spot SET resolved = 1 WHERE id = ?`);
+
+    this.listAllStmt = db.prepare(`${SELECT_COLS} ${ORDER}`);
+    this.listUnresolvedStmt = db.prepare(`${SELECT_COLS} WHERE resolved = 0 ${ORDER}`);
+    this.listByTopicStmt = db.prepare(`${SELECT_COLS} WHERE topic_id = ? ${ORDER}`);
+    this.listByTopicUnresolvedStmt = db.prepare(
+      `${SELECT_COLS} WHERE topic_id = ? AND resolved = 0 ${ORDER}`,
+    );
   }
 
   add(entry: NewWeakSpot): WeakSpotEntry {
@@ -28,20 +42,16 @@ export class SqliteWeakSpotRepository implements WeakSpotRepository {
   }
 
   list(opts: { topicId?: string; includeResolved?: boolean } = {}): WeakSpotEntry[] {
-    const clauses: string[] = [];
-    const params: (string | number)[] = [];
-    if (opts.topicId !== undefined) {
-      clauses.push("topic_id = ?");
-      params.push(opts.topicId);
-    }
-    if (opts.includeResolved !== true) {
-      clauses.push("resolved = 0");
-    }
-    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
-    const stmt = this.db.prepare(
-      `SELECT id, topic_id, reason, created_at, resolved FROM weak_spot ${where} ORDER BY created_at, id`,
-    );
-    return stmt.all(...params).map(toWeakSpot);
+    const includeResolved = opts.includeResolved === true;
+    const rows =
+      opts.topicId !== undefined
+        ? includeResolved
+          ? this.listByTopicStmt.all(opts.topicId)
+          : this.listByTopicUnresolvedStmt.all(opts.topicId)
+        : includeResolved
+          ? this.listAllStmt.all()
+          : this.listUnresolvedStmt.all();
+    return rows.map(toWeakSpot);
   }
 
   resolve(id: number): void {

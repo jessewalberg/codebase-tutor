@@ -30,6 +30,23 @@ class SqliteStore implements Store {
     this.srs = new SqliteSrsRepository(db);
   }
 
+  /**
+   * Run `fn` inside a `BEGIN … COMMIT` transaction; roll back on any throw and
+   * re-raise. Keeps multi-step persistence atomic (e.g. corpus + SRS deck) so a
+   * failure never leaves a half-written DB. Not re-entrant.
+   */
+  transaction<T>(fn: () => T): T {
+    this.db.exec("BEGIN");
+    try {
+      const result = fn();
+      this.db.exec("COMMIT");
+      return result;
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
   close(): void {
     this.db.close();
   }

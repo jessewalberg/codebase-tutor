@@ -22,13 +22,13 @@
 import { z } from "zod";
 import type { LLMProvider } from "../llm/provider.js";
 import type { GatedMessage } from "../safety/egress-gate.js";
+import { StructuredOutputError } from "../llm/structured.js";
 
-/** The inferred domain this research is about (shape mirrors domain.ts). */
-export interface DomainDescriptor {
-  domain: string;
-  confidence: number;
-  signals: string[];
-}
+// The inferred domain this research is about: a single canonical definition
+// lives in `domain.ts`. Re-export it here so existing `from "./research.js"`
+// imports keep working without a duplicate (drift-prone) interface.
+export type { DomainDescriptor } from "./domain.js";
+import type { DomainDescriptor } from "./domain.js";
 
 /** One fetched web page (provenance-tagged, untrusted). */
 export interface WebPage {
@@ -152,10 +152,32 @@ export async function researchIndustry(
     });
   }
 
-  const { value } = await provider.completeStructured(contextSchema, {
-    messages,
-    temperature: 0,
-  });
+  // A structured-output failure (the model returned non-JSON or off-schema)
+  // must NOT abort the whole onboarding. Degrade to a minimal code-only context
+  // with a warning so the pipeline proceeds — industry framing is enrichment,
+  // not a hard dependency.
+  let value: z.infer<typeof contextSchema>;
+  try {
+    ({ value } = await provider.completeStructured(contextSchema, {
+      messages,
+      temperature: 0,
+    }));
+  } catch (cause) {
+    if (cause instanceof StructuredOutputError) {
+      return {
+        domain: domain.domain,
+        summary: `Industry context unavailable for "${domain.domain}" (degraded to code-only).`,
+        keyConcepts: [],
+        sources: [],
+        webAvailable: false,
+        warnings: [
+          ...warnings,
+          `Industry research degraded: the builder returned unusable output (${cause.message}).`,
+        ],
+      };
+    }
+    throw cause;
+  }
 
   return {
     domain: domain.domain,

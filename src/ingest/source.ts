@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { mkdtemp, stat } from "node:fs/promises";
+import { mkdtemp, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -42,8 +42,13 @@ export function isRepoUrl(input: string): boolean {
  */
 export type CloneFn = (url: string, dest: string) => Promise<void>;
 
+/** Wall-clock timeout (ms) for the default shallow clone so a hung remote can't wedge ingestion. */
+export const DEFAULT_CLONE_TIMEOUT_MS = 120_000;
+
 const defaultClone: CloneFn = async (url, dest) => {
-  await execFileAsync("git", ["clone", "--depth", "1", url, dest]);
+  await execFileAsync("git", ["clone", "--depth", "1", url, dest], {
+    timeout: DEFAULT_CLONE_TIMEOUT_MS,
+  });
 };
 
 export async function resolveSource(
@@ -53,7 +58,14 @@ export async function resolveSource(
   if (isRepoUrl(input)) {
     const clone = options.clone ?? defaultClone;
     const dir = await mkdtemp(join(tmpdir(), "codebase-tutor-"));
-    await clone(input, dir);
+    try {
+      await clone(input, dir);
+    } catch (cause) {
+      // Clean up the throwaway temp dir so a failed (or timed-out) clone does
+      // not leak a half-cloned directory under the OS tmpdir.
+      await rm(dir, { recursive: true, force: true }).catch(() => {});
+      throw cause;
+    }
     return { root: dir, origin: "clone", input, ephemeral: true };
   }
 

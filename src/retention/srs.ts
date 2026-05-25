@@ -108,16 +108,67 @@ function difficultyToEase(difficulty: number): number {
   return MAX_DIFFICULTY - difficulty;
 }
 
+/** Thrown when a persisted SRS state blob is not a usable `ts-fsrs` card. */
+export class SrsStateCorruptError extends Error {
+  constructor(detail: string) {
+    super(`SRS state corrupt: ${detail}`);
+    this.name = "SrsStateCorruptError";
+  }
+}
+
+/**
+ * Structural guard for a persisted SRS card blob. The Store treats `state` as
+ * opaque JSON; before ts-fsrs sees it we verify it carries the numeric scheduler
+ * fields it requires (and a coercible `due`). A `Date` field arrives as a string
+ * after a JSON round-trip, so `due`/`last_review` are checked as string|number|
+ * Date, while the scheduling numerics must be present and finite.
+ */
+export function isSrsCardState(value: unknown): value is SrsCardState {
+  if (typeof value !== "object" || value === null) return false;
+  const c = value as Record<string, unknown>;
+
+  const isCoercibleDate = (v: unknown): boolean =>
+    typeof v === "string" || typeof v === "number" || v instanceof Date;
+  const isFiniteNum = (v: unknown): v is number =>
+    typeof v === "number" && Number.isFinite(v);
+
+  if (!isCoercibleDate(c["due"])) return false;
+  for (const key of [
+    "stability",
+    "difficulty",
+    "elapsed_days",
+    "scheduled_days",
+    "reps",
+    "lapses",
+    "state",
+  ] as const) {
+    if (!isFiniteNum(c[key])) return false;
+  }
+  // last_review is optional, but when present must be a coercible date.
+  if (c["last_review"] !== undefined && !isCoercibleDate(c["last_review"])) {
+    return false;
+  }
+  return true;
+}
+
 /**
  * Apply a single review to a card state and return the next state + due date,
  * using DEFAULT `ts-fsrs` parameters.
  *
  * `state` may be a fresh {@link SrsCardState} or an opaque blob just read back
- * from the Store (`unknown`); it is re-hydrated before scheduling.
+ * from the Store (`unknown`); it is GUARDED ({@link isSrsCardState}) and then
+ * re-hydrated before scheduling. A corrupt blob throws {@link SrsStateCorruptError}
+ * with a clear message rather than letting ts-fsrs fail with an opaque internal
+ * error (or silently produce garbage).
  */
 export function review(state: unknown, rating: ReviewRating, now: Date): ReviewResult {
+  if (!isSrsCardState(state)) {
+    throw new SrsStateCorruptError(
+      "persisted card state is missing required ts-fsrs fields",
+    );
+  }
   const grade = RATING_BY_LABEL[rating];
-  const input = toCardInput(state as SrsCardState);
+  const input = toCardInput(state);
   const { card } = scheduler.next(input, now, grade);
 
   return {

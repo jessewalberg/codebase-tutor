@@ -43,7 +43,16 @@ export interface CliRunResult {
 export interface CliRunOptions {
   /** Text written to the child process's STDIN (robust for large prompts). */
   stdin: string;
+  /**
+   * Hard wall-clock timeout (ms) for the child. On expiry the child is killed
+   * and the promise REJECTS with an ETIMEDOUT-tagged error. Defaults to
+   * {@link DEFAULT_CLI_TIMEOUT_MS}.
+   */
+  timeoutMs?: number;
 }
+
+/** Default per-invocation CLI timeout (ms). A hung `claude`/`codex` must not wedge. */
+export const DEFAULT_CLI_TIMEOUT_MS = 120_000;
 
 /**
  * Injectable seam for spawning a CLI. Production uses {@link defaultCliRunner}
@@ -56,22 +65,56 @@ export type CliRunner = (
   opts: CliRunOptions,
 ) => Promise<CliRunResult>;
 
-/** Default runner: spawns `cmd` via `execFile`, writing `stdin` to the child. */
+/**
+ * Default runner: spawns `cmd` via `execFile`, writing `stdin` to the child.
+ *
+ * Robustness (U-review):
+ *   - An injectable wall-clock `timeoutMs` (default {@link DEFAULT_CLI_TIMEOUT_MS})
+ *     kills a hung child and REJECTS with a clear ETIMEDOUT error.
+ *   - A `'error'` handler on the child's stdin REJECTS the promise on a closed
+ *     pipe / EPIPE (a large or early-closed prompt) instead of letting an
+ *     unhandled stream error crash the process.
+ */
 export const defaultCliRunner: CliRunner = (cmd, args, opts) =>
   new Promise<CliRunResult>((resolve, reject) => {
+    const timeout = opts.timeoutMs ?? DEFAULT_CLI_TIMEOUT_MS;
+    let settled = false;
+    const settle = (fn: () => void): void => {
+      if (settled) return;
+      settled = true;
+      fn();
+    };
+
     const child = execFile(
       cmd,
       args,
-      { maxBuffer: 64 * 1024 * 1024 },
+      { maxBuffer: 64 * 1024 * 1024, timeout },
       (error, stdout, stderr) => {
         if (error) {
-          reject(error);
+          // execFile tags a timeout kill with `killed` + a SIGTERM signal; make
+          // the rejection reason explicit so callers can distinguish it.
+          const killed = (error as { killed?: boolean }).killed === true;
+          if (killed) {
+            const timeoutErr = new Error(
+              `${cmd} timed out after ${timeout}ms (ETIMEDOUT)`,
+            ) as Error & { code: string };
+            timeoutErr.code = "ETIMEDOUT";
+            settle(() => reject(timeoutErr));
+            return;
+          }
+          settle(() => reject(error));
           return;
         }
-        resolve({ stdout, stderr });
+        settle(() => resolve({ stdout, stderr }));
       },
     );
+
     if (child.stdin) {
+      // A closed/broken pipe (EPIPE) must REJECT, not throw an unhandled
+      // 'error' event that crashes the process.
+      child.stdin.on("error", (err: Error) => {
+        settle(() => reject(err));
+      });
       child.stdin.end(opts.stdin);
     }
   });
@@ -109,6 +152,18 @@ export interface ClaudeCliProviderOptions {
 /** Shape of the JSON object `claude -p --output-format json` prints. */
 interface ClaudeJsonOutput {
   result?: unknown;
+  /** True when the turn failed; `result` then holds error text, not a completion. */
+  is_error?: unknown;
+  /** A non-"success" subtype (e.g. "error_max_turns") also marks a failed turn. */
+  subtype?: unknown;
+}
+
+/** Thrown when the `claude` CLI reports a failed turn (`is_error`/`subtype`). */
+export class ClaudeCliError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ClaudeCliError";
+  }
 }
 
 /**
@@ -158,18 +213,42 @@ export class ClaudeCliProvider implements LLMProvider {
   }
 }
 
-/** Parse claude's JSON stdout; return `.result` (string), else raw stdout. */
+/**
+ * Parse claude's JSON stdout into the assistant text.
+ *
+ * If the envelope marks a FAILED turn (`is_error: true`, or a non-"success"
+ * `subtype`), THROW {@link ClaudeCliError} instead of returning `.result` —
+ * `.result` on a failed turn is error text, and returning it as a completion
+ * would silently feed an error string downstream (e.g. as a corpus chunk or a
+ * grade). Otherwise return `.result` (string), else raw stdout.
+ */
 function extractClaudeText(stdout: string): string {
+  let parsed: ClaudeJsonOutput | undefined;
   try {
-    const parsed = JSON.parse(stdout) as ClaudeJsonOutput;
-    if (typeof parsed.result === "string") return parsed.result;
-    if (parsed.result !== undefined && parsed.result !== null) {
-      return typeof parsed.result === "object"
-        ? JSON.stringify(parsed.result)
-        : String(parsed.result);
-    }
+    parsed = JSON.parse(stdout) as ClaudeJsonOutput;
   } catch {
-    // Not JSON — fall through to raw stdout.
+    // Not JSON — fall through to raw stdout (the documented bare-text fallback).
+    return stdout;
+  }
+
+  const failed =
+    parsed.is_error === true ||
+    (typeof parsed.subtype === "string" && parsed.subtype !== "success");
+  if (failed) {
+    const detail =
+      typeof parsed.result === "string"
+        ? parsed.result
+        : typeof parsed.subtype === "string"
+          ? parsed.subtype
+          : "unknown error";
+    throw new ClaudeCliError(`claude CLI reported a failed turn: ${detail}`);
+  }
+
+  if (typeof parsed.result === "string") return parsed.result;
+  if (parsed.result !== undefined && parsed.result !== null) {
+    return typeof parsed.result === "object"
+      ? JSON.stringify(parsed.result)
+      : String(parsed.result);
   }
   return stdout;
 }

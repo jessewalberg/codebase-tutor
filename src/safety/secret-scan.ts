@@ -14,7 +14,7 @@
  * verification is itself egress and would defeat the boundary.
  */
 
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 
 export type ScannerTool = "gitleaks" | "secretlint";
 
@@ -52,12 +52,35 @@ export type ScannerExec = (content: string) => Promise<SecretFinding[]>;
 
 const REDACTION = "‹REDACTED:secret›";
 
-/** Replace every finding's match with a redaction placeholder. */
+/**
+ * Replace every finding with a redaction placeholder. Redaction is driven by the
+ * located SPAN (`start` + `match.length`), not by string-replacing the literal
+ * match — a real gitleaks/secretlint exec reports byte/char offsets, and the
+ * located substring at `start` may differ from `match` after invisible-char
+ * normalization. Spans are applied right-to-left so earlier offsets stay valid.
+ * Findings whose span is out of range fall back to a literal split-replace (so a
+ * fake exec that reports only `match` still redacts).
+ */
 function redact(content: string, findings: SecretFinding[]): string {
+  if (findings.length === 0) return content;
+
+  // Sort by start descending so splicing one span does not shift the next.
+  const spans = findings
+    .filter((f) => f.match.length > 0)
+    .map((f) => ({ start: f.start, end: f.start + f.match.length, match: f.match }))
+    .sort((a, b) => b.start - a.start);
+
   let out = content;
-  for (const f of findings) {
-    if (f.match.length === 0) continue;
-    out = out.split(f.match).join(REDACTION);
+  for (const span of spans) {
+    const inRange =
+      span.start >= 0 && span.end <= out.length && span.start < span.end;
+    if (inRange) {
+      out = out.slice(0, span.start) + REDACTION + out.slice(span.end);
+    } else {
+      // Fallback: offsets did not line up (e.g. a fake exec with a stale start);
+      // redact every literal occurrence of the matched secret instead.
+      out = out.split(span.match).join(REDACTION);
+    }
   }
   return out;
 }
@@ -116,22 +139,182 @@ export const defaultProbe: ToolProbe = (tool) => {
 
 export interface ResolveScannerOptions {
   probe?: ToolProbe;
+  /**
+   * Override the subprocess seam. When omitted, {@link resolveScanner} builds a
+   * REAL subprocess-backed exec for the resolved tool ({@link makeRealExec}) —
+   * the production default. Tests inject a fake to stay offline.
+   */
   exec?: ScannerExec;
 }
 
 /**
  * Resolve the strongest available scanner: gitleaks, else secretlint, else
- * HARD REFUSE. The `exec` is supplied (tests inject a fake); production wiring
- * passes a real subprocess runner.
+ * HARD REFUSE. When no `exec` is supplied the resolved scanner is backed by a
+ * REAL subprocess (`makeRealExec(tool)`), so production wiring that does NOT
+ * pass an `exec` still makes live calls (it never falls back to a throwing
+ * stub). Tests inject a fake `exec` to stay offline.
  */
 export function resolveScanner(options: ResolveScannerOptions = {}): SecretScanner {
   const probe = options.probe ?? defaultProbe;
-  const exec = options.exec ?? notWiredExec;
-  if (probe("gitleaks")) return new GitleaksScanner(exec);
-  if (probe("secretlint")) return new SecretlintScanner(exec);
+  if (probe("gitleaks")) {
+    return new GitleaksScanner(options.exec ?? makeRealExec("gitleaks"));
+  }
+  if (probe("secretlint")) {
+    return new SecretlintScanner(options.exec ?? makeRealExec("secretlint"));
+  }
   throw new NoScannerAvailableError();
 }
 
-const notWiredExec: ScannerExec = async () => {
-  throw new Error("resolveScanner: no ScannerExec wired; provide options.exec");
-};
+/** Spawn a tool, write `content` to its stdin, resolve its stdout. */
+export type SubprocessRunner = (
+  cmd: string,
+  args: string[],
+  stdin: string,
+) => Promise<{ stdout: string; stderr: string; code: number }>;
+
+/**
+ * Default subprocess runner: spawn `cmd args`, pipe `stdin`, and resolve with
+ * stdout/stderr/exit code. A NON-ZERO exit is NOT an error here — scanners
+ * signal "findings present" via a non-zero code, which the parsers interpret.
+ */
+const defaultSubprocessRunner: SubprocessRunner = (cmd, args, stdin) =>
+  new Promise((resolve, reject) => {
+    const child = execFile(
+      cmd,
+      args,
+      { maxBuffer: 64 * 1024 * 1024 },
+      (error, stdout, stderr) => {
+        // execFile reports a non-zero exit as `error`; capture the code rather
+        // than rejecting, since scanners use exit codes to signal findings.
+        const code =
+          error && typeof (error as { code?: unknown }).code === "number"
+            ? (error as { code: number }).code
+            : 0;
+        // A real spawn failure (ENOENT, etc.) has a string `code` — reject those.
+        if (error && typeof (error as { code?: unknown }).code !== "number") {
+          reject(error);
+          return;
+        }
+        resolve({ stdout, stderr, code });
+      },
+    );
+    if (child.stdin) {
+      child.stdin.on("error", () => {
+        // Ignore EPIPE: the scanner may close stdin early; stdout parsing wins.
+      });
+      child.stdin.end(stdin);
+    }
+  });
+
+/** Locate `needle` inside `content`, returning a `SecretFinding` or null. */
+function findingFor(content: string, needle: string): SecretFinding | null {
+  if (needle.length === 0) return null;
+  const start = content.indexOf(needle);
+  if (start < 0) return null;
+  return { match: needle, start };
+}
+
+/**
+ * Parse gitleaks `--report-format json` stdout into findings located in
+ * `content`. gitleaks emits an array of `{ Secret, Match, ... }`; we prefer the
+ * `Secret` field (the credential), falling back to `Match` (the surrounding
+ * line). Offsets are derived from `content` so {@link redact} can splice them.
+ */
+function parseGitleaks(content: string, stdout: string): SecretFinding[] {
+  const trimmed = stdout.trim();
+  if (trimmed.length === 0) return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(parsed)) return [];
+  const findings: SecretFinding[] = [];
+  for (const raw of parsed) {
+    if (typeof raw !== "object" || raw === null) continue;
+    const rec = raw as { Secret?: unknown; Match?: unknown };
+    const needle =
+      typeof rec.Secret === "string" && rec.Secret.length > 0
+        ? rec.Secret
+        : typeof rec.Match === "string"
+          ? rec.Match
+          : "";
+    const f = findingFor(content, needle);
+    if (f !== null) findings.push(f);
+  }
+  return findings;
+}
+
+/**
+ * Parse secretlint `--format json` stdout into findings located in `content`.
+ * secretlint emits `[{ messages: [{ range: [start, end] }] }]`; we map each
+ * range back to the substring of `content` so {@link redact} can splice it.
+ */
+function parseSecretlint(content: string, stdout: string): SecretFinding[] {
+  const trimmed = stdout.trim();
+  if (trimmed.length === 0) return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(parsed)) return [];
+  const findings: SecretFinding[] = [];
+  for (const file of parsed) {
+    if (typeof file !== "object" || file === null) continue;
+    const messages = (file as { messages?: unknown }).messages;
+    if (!Array.isArray(messages)) continue;
+    for (const m of messages) {
+      if (typeof m !== "object" || m === null) continue;
+      const range = (m as { range?: unknown }).range;
+      if (
+        Array.isArray(range) &&
+        typeof range[0] === "number" &&
+        typeof range[1] === "number" &&
+        range[0] >= 0 &&
+        range[1] <= content.length &&
+        range[0] < range[1]
+      ) {
+        findings.push({
+          match: content.slice(range[0], range[1]),
+          start: range[0],
+        });
+      }
+    }
+  }
+  return findings;
+}
+
+/**
+ * Build a REAL, subprocess-backed {@link ScannerExec} for `tool`. The content is
+ * piped to the tool's stdin and the JSON report is parsed back into located
+ * findings. This is the PRODUCTION default `resolveScanner` wires when no `exec`
+ * is injected — there is no throwing stub fallback (the headline-bug fix). The
+ * `runner` is injectable so the wiring can be exercised against a real, trivial
+ * subprocess in tests without requiring gitleaks/secretlint on PATH.
+ */
+export function makeRealExec(
+  tool: ScannerTool,
+  runner: SubprocessRunner = defaultSubprocessRunner,
+): ScannerExec {
+  return async (content: string): Promise<SecretFinding[]> => {
+    if (tool === "gitleaks") {
+      // gitleaks stdin: read from STDIN, JSON report to stdout.
+      const { stdout } = await runner(
+        "gitleaks",
+        ["stdin", "--report-format", "json", "--report-path", "/dev/stdout", "--no-banner"],
+        content,
+      );
+      return parseGitleaks(content, stdout);
+    }
+    // secretlint: scan stdin as a virtual file, JSON formatter to stdout.
+    const { stdout } = await runner(
+      "secretlint",
+      ["--format", "json", "--stdin-filename", "stdin.txt", "--stdin"],
+      content,
+    );
+    return parseSecretlint(content, stdout);
+  };
+}

@@ -36,7 +36,9 @@ import type { Rubric } from "../rubric/types.js";
 import type { ExpeditionStop } from "../ingest/expedition-order.js";
 import { gradeAnswer, type ElementVerdict } from "../grader/grade.js";
 import { DEFAULT_FOLLOWUP_BUDGET, nextFollowup, type GapStatus } from "./followup.js";
+import { nextProbe } from "../grader/probes.js";
 import { reveal } from "./reveal.js";
+import { scoreTopic, type GroundedCounts, type TopicSignals } from "../readiness/score.js";
 
 /**
  * The injectable interactive boundary. `ask` returns the learner's typed answer;
@@ -136,14 +138,42 @@ function gapStatusFor(
   return v?.status === "wrong" ? "wrong" : "missing";
 }
 
-/** Compose a readiness row from a topic outcome. A revealed topic is capped low. */
-function readinessFor(topicId: string, mastered: boolean, now: number): Readiness {
-  return {
-    topicId,
-    score: mastered ? 1 : 0.3,
-    status: mastered ? "mastered" : "shaky",
-    updatedAt: now,
-  };
+/**
+ * Tally how the GROUNDED rubric elements scored, from the latest per-element
+ * verdicts. A grounded element with no verdict (the grader never scored it) is
+ * counted `missing` — mirroring `compose.ts`'s "absent ⇒ unsatisfied" rule. Only
+ * grounded elements count toward readiness (inferred elements never alone gate).
+ */
+function groundedCountsOf(
+  rubric: Rubric,
+  verdicts: readonly ElementVerdict[],
+): GroundedCounts {
+  const statusById = new Map<number, ElementVerdict["status"]>();
+  for (const v of verdicts) statusById.set(v.elementId, v.status);
+
+  const counts: GroundedCounts = { present: 0, missing: 0, wrong: 0 };
+  rubric.elements.forEach((element, index) => {
+    if (element.tier !== "grounded") return;
+    const status = statusById.get(index);
+    if (status === "present") counts.present += 1;
+    else if (status === "wrong") counts.wrong += 1;
+    else counts.missing += 1; // missing OR absent verdict
+  });
+  return counts;
+}
+
+/**
+ * Compose a readiness row from the topic's session signals via the canonical
+ * {@link scoreTopic} formula (R11): grounded coverage + follow-up survival, with
+ * a reveal hard-capping below mastery. Replaces the prior 0.3/1.0 placeholder.
+ */
+function readinessFor(
+  topicId: string,
+  signals: TopicSignals,
+  now: number,
+): Readiness {
+  const { score, status } = scoreTopic(signals);
+  return { topicId, score, status, updatedAt: now };
 }
 
 /**
@@ -170,10 +200,20 @@ export async function runSession(deps: SessionDeps): Promise<SessionResult> {
     deps.store.weakSpots.add(entry);
   };
 
-  const writeReadiness = (topicId: string, mastered: boolean): void => {
-    deps.store.readiness.upsert(readinessFor(topicId, mastered, now()));
-    readinessWritten.push({ topicId, score: mastered ? 1 : 0.3 });
+  const writeReadiness = (topicId: string, signals: TopicSignals): void => {
+    const row = readinessFor(topicId, signals, now());
+    deps.store.readiness.upsert(row);
+    readinessWritten.push({ topicId, score: row.score });
   };
+
+  // Signals for a topic that was conceded ("I don't know") or revealed without
+  // any grounded coverage: nothing demonstrated, model answer shown.
+  const revealedSignals = (budget: number): TopicSignals => ({
+    attempted: true,
+    revealed: true,
+    grounded: { present: 0, missing: 0, wrong: 0 },
+    followup: { attemptsUsed: 0, budget },
+  });
 
   // Resolve any pre-existing weak spots we are about to revisit so they don't
   // resurface forever; a fresh failure this session re-logs them.
@@ -214,7 +254,7 @@ export async function runSession(deps: SessionDeps): Promise<SessionResult> {
       io.print(r.modelAnswer);
       markWeak(r.weakSpot);
       revealed.push(topicId);
-      writeReadiness(topicId, false);
+      writeReadiness(topicId, revealedSignals(budget));
       continue;
     }
 
@@ -222,12 +262,30 @@ export async function runSession(deps: SessionDeps): Promise<SessionResult> {
     let result = await gradeAnswer(rubric, answer, { grader: deps.grader });
     let attemptsUsed = 0;
     let pausedInFollowup = false;
+    let probeFired = false;
 
     while (result.composed.outcome !== "passing") {
       const firstUnsatisfied = result.composed.unsatisfied[0];
       if (firstUnsatisfied === undefined) break; // defensive — no grounded gap
       const element = rubric.elements[firstUnsatisfied]!;
       const gap = gapStatusFor(firstUnsatisfied, result.verdicts);
+
+      // Bluff-resistant probe (R9, AE7): fluency is not understanding. Once per
+      // topic, alongside the gap follow-up, attack the gap with a deterministic
+      // counterfactual/predict/locate probe a memorized-prose answer can't pass.
+      if (!probeFired) {
+        probeFired = true;
+        const probe = nextProbe(element, answer);
+        const probeReply = await io.ask(probe.question);
+        if (probeReply === PAUSE_TOKEN) {
+          pausedInFollowup = true;
+          break;
+        }
+        attemptsUsed += 1;
+        if (isDontKnow(probeReply)) break;
+        result = await gradeAnswer(rubric, probeReply, { grader: deps.grader });
+        continue;
+      }
 
       const followup = nextFollowup(element, gap, answer, attemptsUsed, budget);
       if (followup === null) break; // budget spent ⇒ reveal below
@@ -252,15 +310,26 @@ export async function runSession(deps: SessionDeps): Promise<SessionResult> {
       break;
     }
 
+    const grounded = groundedCountsOf(rubric, result.verdicts);
     if (result.composed.outcome === "passing") {
-      writeReadiness(topicId, true);
+      writeReadiness(topicId, {
+        attempted: true,
+        revealed: false,
+        grounded,
+        followup: { attemptsUsed, budget },
+      });
     } else {
       // Exhausted (or conceded mid-chain): reveal the model answer + mark weak.
       const r = reveal(rubric, "exhausted", now());
       io.print(r.modelAnswer);
       markWeak(r.weakSpot);
       revealed.push(topicId);
-      writeReadiness(topicId, false);
+      writeReadiness(topicId, {
+        attempted: true,
+        revealed: true,
+        grounded,
+        followup: { attemptsUsed, budget },
+      });
     }
   }
 
