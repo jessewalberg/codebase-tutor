@@ -110,9 +110,13 @@ export const defaultCliRunner: CliRunner = (cmd, args, opts) =>
     );
 
     if (child.stdin) {
-      // A closed/broken pipe (EPIPE) must REJECT, not throw an unhandled
-      // 'error' event that crashes the process.
-      child.stdin.on("error", (err: Error) => {
+      // A broken pipe (EPIPE) happens when the child exits before draining the
+      // prompt. It must be HANDLED (an unhandled 'error' event crashes the
+      // process), but it is benign: the `execFile` callback is the authority on
+      // success/failure, so a fast command that ignored stdin but exited 0 must
+      // still resolve. Only surface genuinely unexpected stdin errors.
+      child.stdin.on("error", (err: NodeJS.ErrnoException) => {
+        if (err.code === "EPIPE" || err.code === "ERR_STREAM_DESTROYED") return;
         settle(() => reject(err));
       });
       child.stdin.end(opts.stdin);
